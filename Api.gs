@@ -390,15 +390,27 @@ function doPost(e) {
     } else if (action === "resetMeter") {
       var authReset = requireAuth(token, "admin");
       activeSession = authReset.ok ? authReset.session : null;
-      if (authReset.ok) mutationStarted = true;
-      res = authReset.ok
-        ? batalCatatMeter(data.id, data.alasan || data.reason || "", {
+      if (!authReset.ok) {
+        res = authReset.response;
+      } else {
+        var rawResetActionId = typeof data.actionId === "string" ? data.actionId.trim() : "";
+        if (!/^[A-Za-z0-9-]{6,80}$/.test(rawResetActionId)) {
+          res = {
+            success: false,
+            status: "error",
+            code: "MISSING_ACTION_ID",
+            message: "actionId wajib diisi (6-80 karakter huruf, angka, atau tanda hubung) untuk keamanan idempotensi reset meter."
+          };
+        } else {
+          mutationStarted = true;
+          res = batalCatatMeter(data.id, data.alasan || data.reason || "", {
             periode: data.periode,
             expectedMeterKini: data.expectedMeterKini,
-            actionId: data.actionId,
+            actionId: rawResetActionId,
             petugas: (authReset.session && (authReset.session.namaLengkap || authReset.session.username)) || "Admin"
-          })
-        : authReset.response;
+          });
+        }
+      }
     } else if (action === "cancelPayment") {
       var authCancel = requireAuth(token, "admin");
       activeSession = authCancel.ok ? authCancel.session : null;

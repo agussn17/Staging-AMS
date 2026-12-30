@@ -451,6 +451,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     inputSheet.getRange(3, 9).setValue(190000);
     const resetRes = env.invokePost('resetMeter', {
       id: 'P002',
+      actionId: 'RST-DODI-0001',
       alasan: 'Reset salah input pelanggan Dodi',
       periode: 'Desember 2026'
     }, adminToken);
@@ -1912,7 +1913,37 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     }, petugasToken);
     expect(validDualSameFoto.success).toBe(true);
 
-    // F-03 atribusi petugas pada resetMeter langsung oleh Admin
+    // F-03 wajib actionId pada endpoint API resetMeter (cegah reset ganda dari klien eksternal)
+    const resetMissingActionId = env.invokePost('resetMeter', {
+      id: 'F006',
+      periode: activePeriode,
+      expectedMeterKini: 20,
+      alasan: 'Coba reset tanpa actionId'
+    }, adminToken);
+    expect(resetMissingActionId.success).toBe(false);
+    expect(resetMissingActionId.code).toBe('MISSING_ACTION_ID');
+
+    const resetBlankActionId = env.invokePost('resetMeter', {
+      id: 'F006',
+      actionId: '   ',
+      periode: activePeriode,
+      expectedMeterKini: 20,
+      alasan: 'Coba reset dengan actionId spasi'
+    }, adminToken);
+    expect(resetBlankActionId.success).toBe(false);
+    expect(resetBlankActionId.code).toBe('MISSING_ACTION_ID');
+
+    const resetInvalidActionId = env.invokePost('resetMeter', {
+      id: 'F006',
+      actionId: 'ab',
+      periode: activePeriode,
+      expectedMeterKini: 20,
+      alasan: 'Coba reset dengan actionId terlalu pendek'
+    }, adminToken);
+    expect(resetInvalidActionId.success).toBe(false);
+    expect(resetInvalidActionId.code).toBe('MISSING_ACTION_ID');
+
+    // F-03 atribusi petugas pada resetMeter langsung oleh Admin (dengan actionId valid)
     const directResetRes = env.invokePost('resetMeter', {
       id: 'F006',
       actionId: 'RST-DIR-ADMIN-01',

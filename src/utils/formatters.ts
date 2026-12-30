@@ -257,6 +257,7 @@ export function generateWhatsAppMessage(params: {
   biayaAir: number;
   tunggakanLalu: number;
   totalTagihan: number;
+  sudahDibayar?: number;
   jumlahBayar?: number;
   sisaTunggakan?: number;
   noTransaksi?: string;
@@ -304,6 +305,17 @@ Rincian Meter:
 Terima kasih.`;
   }
 
+  const paid = Math.max(0, Number(params.sudahDibayar) || 0);
+  const hasExplicitSisa = params.sisaTunggakan !== undefined && params.sisaTunggakan !== null;
+  const sisa = hasExplicitSisa
+    ? Math.max(0, Number(params.sisaTunggakan) || 0)
+    : Math.max(0, params.totalTagihan - paid);
+  const showBalanceBreakdown = (paid > 0) || (hasExplicitSisa && sisa !== Math.max(0, params.totalTagihan));
+  const summarySection = showBalanceBreakdown
+    ? `Total Tagihan : ${formatRupiah(params.totalTagihan)}${paid > 0 ? `\nSudah Dibayar : ${formatRupiah(paid)}` : ''}
+${sisa <= 0 ? '*STATUS : LUNAS ✅*' : `*SISA TAGIHAN : ${formatRupiah(sisa)}*`}`
+    : `*TOTAL TAGIHAN : ${formatRupiah(params.totalTagihan)}*`;
+
   return `${headerPrefix}*TAGIHAN PEMAKAIAN AIR*
 ----------------------------------------
 Nama : *${params.namaPelanggan}*
@@ -318,7 +330,7 @@ Rincian Tagihan:
 • Biaya Air : ${formatRupiah(params.biayaAir)}
 • Tunggakan Lalu : ${formatRupiah(params.tunggakanLalu)}
 ----------------------------------------
-*TOTAL TAGIHAN : ${formatRupiah(params.totalTagihan)}*
+${summarySection}
 ----------------------------------------
 ${rekeningSection}Terima kasih.`;
 }

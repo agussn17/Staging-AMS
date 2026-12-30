@@ -420,7 +420,11 @@ function doPost(e) {
             data.noTransaksi,
             data.alasan || data.reason || "",
             authCancel.session,
-            data.allowClosedPeriod === true
+            data.allowClosedPeriod === true,
+            {
+              expectedJumlahBayar: data.expectedJumlahBayar,
+              expectedMetode: data.expectedMetode
+            }
           )
         : authCancel.response;
     } else if (action === "reconcileCash") {
@@ -2989,45 +2993,127 @@ function deleteCustomerApi(data) {
     };
   }
 
-  var deleted = false;
+  var custRowSnapshot = null;
+  var meterRowSnapshot = null;
+  var meterFormulasSnapshot = null;
+  var oldFotoRef = "";
   if (custRow !== -1) {
-    sheetPelanggan.deleteRow(custRow);
-    deleted = true;
+    var custCols = Math.max(1, sheetPelanggan.getLastColumn());
+    custRowSnapshot = sheetPelanggan.getRange(custRow, 1, 1, custCols).getValues()[0];
   }
   if (meterRow !== -1) {
-    if (sheetInput.getMaxColumns() >= 11) {
-      var oldFotoRef = sheetInput.getRange(meterRow, 11).getValue();
-      if (oldFotoRef && typeof hapusFotoMeterDrive_ === "function") {
-        hapusFotoMeterDrive_(oldFotoRef);
-      }
+    var meterCols = Math.max(1, sheetInput.getLastColumn());
+    meterRowSnapshot = sheetInput.getRange(meterRow, 1, 1, meterCols).getValues()[0];
+    try {
+      meterFormulasSnapshot = sheetInput.getRange(meterRow, 1, 1, meterCols).getFormulas()[0];
+    } catch (eCapMeterF) {
+      meterFormulasSnapshot = null;
     }
-    sheetInput.deleteRow(meterRow);
-    deleted = true;
+    if (sheetInput.getMaxColumns() >= 11 && meterCols >= 11) {
+      oldFotoRef = sheetInput.getRange(meterRow, 11).getValue();
+    }
   }
-  if (deleted) {
-    var sheetRev = ss.getSheetByName("PENGAJUAN_REVISI");
-    if (sheetRev && sheetRev.getLastRow() >= 2 && sheetRev.getMaxColumns() >= 16) {
-      var revLastRow = sheetRev.getLastRow();
-      var revRows = sheetRev.getRange(2, 1, revLastRow - 1, 16).getValues();
-      var rejectTs = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
-      for (var rIdx = 0; rIdx < revRows.length; rIdx++) {
-        var rTarget = String(revRows[rIdx][3] || "").trim().toUpperCase();
-        var rStatus = String(revRows[rIdx][12] || "").trim().toUpperCase();
-        if (rTarget === targetId && rStatus === "PENDING") {
-          var sheetRowNum = rIdx + 2;
-          sheetRev.getRange(sheetRowNum, 13, 1, 4).setValues([[
-            "REJECTED",
-            "Sistem",
-            rejectTs,
-            "Ditolak otomatis karena data pelanggan telah dihapus"
-          ]]);
-          sheetRev.getRange(sheetRowNum, 15).setNumberFormat("@").setValue(rejectTs);
+
+  var deleted = false;
+  var custDeleted = false;
+  var meterDeleted = false;
+  try {
+    if (custRow !== -1) {
+      sheetPelanggan.deleteRow(custRow);
+      custDeleted = true;
+      deleted = true;
+    }
+    if (meterRow !== -1) {
+      sheetInput.deleteRow(meterRow);
+      meterDeleted = true;
+      deleted = true;
+    }
+    if (deleted) {
+      var sheetRev = ss.getSheetByName("PENGAJUAN_REVISI");
+      if (sheetRev && sheetRev.getLastRow() >= 2 && sheetRev.getMaxColumns() >= 16) {
+        var revLastRow = sheetRev.getLastRow();
+        var revRows = sheetRev.getRange(2, 1, revLastRow - 1, 16).getValues();
+        var rejectTs = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+        for (var rIdx = 0; rIdx < revRows.length; rIdx++) {
+          var rTarget = String(revRows[rIdx][3] || "").trim().toUpperCase();
+          var rStatus = String(revRows[rIdx][12] || "").trim().toUpperCase();
+          if (rTarget === targetId && rStatus === "PENDING") {
+            var sheetRowNum = rIdx + 2;
+            sheetRev.getRange(sheetRowNum, 13, 1, 4).setValues([[
+              "REJECTED",
+              "Sistem",
+              rejectTs,
+              "Ditolak otomatis karena data pelanggan telah dihapus"
+            ]]);
+            sheetRev.getRange(sheetRowNum, 15).setNumberFormat("@").setValue(rejectTs);
+          }
         }
       }
     }
+    SpreadsheetApp.flush();
+  } catch (errDelCust) {
+    var delRbErrors = [];
+    if (custDeleted && custRowSnapshot) {
+      try {
+        sheetPelanggan.appendRow(custRowSnapshot);
+        sheetPelanggan.getRange(sheetPelanggan.getLastRow(), 1).setNumberFormat("@").setValue(custRowSnapshot[0]);
+      } catch (eRbDelCust) {
+        delRbErrors.push("DATA PELANGGAN: " + eRbDelCust);
+      }
+    }
+    if (meterDeleted && meterRowSnapshot) {
+      try {
+        var restoreMeterRow = [];
+        for (var rm = 0; rm < meterRowSnapshot.length; rm++) {
+          var fm = meterFormulasSnapshot && meterFormulasSnapshot[rm];
+          restoreMeterRow.push(fm ? fm : meterRowSnapshot[rm]);
+        }
+        sheetInput.appendRow(restoreMeterRow);
+        sheetInput.getRange(sheetInput.getLastRow(), 1).setNumberFormat("@").setValue(meterRowSnapshot[0]);
+      } catch (eRbDelMeter) {
+        delRbErrors.push("INPUT METER: " + eRbDelMeter);
+      }
+    }
+    try { SpreadsheetApp.flush(); } catch (eFlushDelRb) {}
+    return {
+      success: false,
+      status: "error",
+      code: "DELETE_CUSTOMER_FAILED",
+      rollbackSucceeded: delRbErrors.length === 0,
+      message: delRbErrors.length === 0
+        ? "Penghapusan pelanggan gagal (" + errDelCust + "). Seluruh data pelanggan dan meter telah dipulihkan."
+        : "Penghapusan pelanggan gagal (" + errDelCust + ") dan pemulihan sebagian gagal (" + delRbErrors.join("; ") + "). Segera periksa integritas sheet."
+    };
   }
-  SpreadsheetApp.flush();
-  return {
+
+  // Hapus foto Drive HANYA setelah seluruh penghapusan sheet & flush berhasil
+  var photoDeleteWarning = "";
+  var photoDeleteError = "";
+  if (deleted && oldFotoRef && typeof hapusFotoMeterDrive_ === "function") {
+    try {
+      var delPhotoRes = hapusFotoMeterDrive_(oldFotoRef);
+      if (!delPhotoRes || delPhotoRes.ok === false) {
+        photoDeleteError = (delPhotoRes && delPhotoRes.error) || "Gagal menghapus foto lama dari Drive.";
+        photoDeleteWarning = "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+        if (typeof enqueueFailedPhotoCleanup_ === "function") {
+          enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
+        }
+      }
+    } catch (eDelFoto) {
+      photoDeleteError = String((eDelFoto && eDelFoto.message) || eDelFoto);
+      photoDeleteWarning = "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+      if (typeof enqueueFailedPhotoCleanup_ === "function") {
+        enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
+      }
+    }
+  }
+
+  var delAuditMeta = { force: isForce, reasons: reasons };
+  if (photoDeleteError) {
+    delAuditMeta.photoDeleteFailed = true;
+    delAuditMeta.photoDeleteError = photoDeleteError;
+  }
+  var delResponse = {
     success: true,
     alreadyProcessed: !deleted,
     status: "success",
@@ -3038,9 +3124,13 @@ function deleteCustomerApi(data) {
       sebelum: deletedSnapshot,
       sesudah: "",
       alasan: cleanAlasan,
-      meta: { force: isForce, reasons: reasons }
+      meta: delAuditMeta
     } : undefined
   };
+  if (photoDeleteWarning) {
+    delResponse.photoDeleteWarning = photoDeleteWarning;
+  }
+  return delResponse;
 }
 
 function updateCustomerApi(data) {
@@ -6119,6 +6209,8 @@ function ambilAuditLogsApi_(data) {
       status: "success",
       logs: [],
       totalCount: 0,
+      offset: 0,
+      hasMore: false,
       availableActions: []
     };
   }
@@ -6135,6 +6227,7 @@ function ambilAuditLogsApi_(data) {
   var filterEntityType = String((data && data.entityType) || "").trim().toLowerCase();
   var search = String((data && data.search) || "").trim().toLowerCase();
   var limit = Math.min(500, Math.max(20, Number(data && data.limit) || 250));
+  var offset = Math.max(0, Math.floor(Number(data && data.offset) || 0));
 
   var actionSet = {};
   var matchedLogs = [];
@@ -6199,12 +6292,15 @@ function ambilAuditLogsApi_(data) {
   }
 
   var availableActions = Object.keys(actionSet).sort();
+  var pageLogs = matchedLogs.slice(offset, offset + limit);
 
   return {
     success: true,
     status: "success",
-    logs: matchedLogs.slice(0, limit),
+    logs: pageLogs,
     totalCount: matchedLogs.length,
+    offset: offset,
+    hasMore: offset + pageLogs.length < matchedLogs.length,
     availableActions: availableActions
   };
 }

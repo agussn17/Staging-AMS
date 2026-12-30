@@ -1959,6 +1959,284 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     // Verifikasi akhir: deteksiDivergensiPembayaran bersih pada baris valid & tanpa error rumus baru
     expect(env.findFormulaErrors()).toEqual([]);
   });
+
+  it('19. Audit Gabungan Jalur Inti (CASH-01, PAY-CANCEL-01..03, RESET-01..02, DELETE-01..02, AUDIT-01/03/05)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petugasToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const activePeriode = 'Desember 2026';
+
+    const shPel = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shPemb = env.ss.getSheetByName('PEMBAYARAN')!;
+    const shRiw = env.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
+    const shAudit = env.ss.getSheetByName('AUDIT_LOG')!;
+    const props = env.ctx.PropertiesService.getScriptProperties();
+
+    // Seed pelanggan G001 (foto + meter + bayar) dan G002 (foto + meter untuk reset & hapus)
+    expect(env.invokePost('addCustomer', { id: 'G001', nama: 'Warga Kas 1', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('addCustomer', { id: 'G002', nama: 'Warga Foto 2', meterAwal: 20, tunggakan: 0 }, adminToken).success).toBe(true);
+    const saveG001 = env.invokePost('saveMeter', { id: 'G001', meterKini: 20, periode: activePeriode, actionId: 'MTR-G001-1' }, petugasToken);
+    const saveG002 = env.invokePost('saveMeter', { id: 'G002', meterKini: 25, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-G002-1' }, petugasToken);
+    expect(saveG001.success).toBe(true);
+    expect(saveG002.success).toBe(true);
+
+    const payG001 = env.invokePost('processPayment', {
+      idPelanggan: 'G001',
+      jumlahBayar: 100000,
+      metode: 'Tunai',
+      kasir: 'Petugas 1',
+      noTransaksi: 'TRX-G001-0001',
+      periodeKlien: activePeriode
+    }, petugasToken);
+    expect(payG001.success).toBe(true);
+
+    // Revise payment (AUDIT-05)
+    const revPay = env.invokePost('revisePayment', {
+      noTransaksi: 'TRX-G001-0001',
+      jumlahBayarBaru: 120000,
+      metode: 'Transfer',
+      alasan: 'Koreksi nominal pembayaran warga G001'
+    }, adminToken);
+    expect(revPay.success).toBe(true);
+
+    // PAY-CANCEL-03: Tolak pembatalan jika expectedJumlahBayar atau expectedMetode sudah basi
+    const staleAmtCancel = env.invokePost('cancelPayment', {
+      noTransaksi: 'TRX-G001-0001',
+      alasan: 'Coba batal dengan nominal lama',
+      expectedJumlahBayar: 100000,
+      expectedMetode: 'Transfer'
+    }, adminToken);
+    expect(staleAmtCancel.success).toBe(false);
+    expect(staleAmtCancel.code).toBe('STALE_PAYMENT');
+
+    const staleMethodCancel = env.invokePost('cancelPayment', {
+      noTransaksi: 'TRX-G001-0001',
+      alasan: 'Coba batal dengan metode lama',
+      expectedJumlahBayar: 120000,
+      expectedMetode: 'Tunai'
+    }, adminToken);
+    expect(staleMethodCancel.success).toBe(false);
+    expect(staleMethodCancel.code).toBe('STALE_PAYMENT');
+
+    // PAY-CANCEL-01: Sheet PEMBAYARAN hilang -> tolak sebelum mutasi
+    const origGetSheetByName = env.ss.getSheetByName.bind(env.ss);
+    env.ss.getSheetByName = (name: string) => (name === 'PEMBAYARAN' ? null : origGetSheetByName(name));
+    const cancelNoPembSheet = env.invokePost('cancelPayment', {
+      noTransaksi: 'TRX-G001-0001',
+      alasan: 'Coba batal tanpa sheet PEMBAYARAN',
+      expectedJumlahBayar: 120000,
+      expectedMetode: 'Transfer'
+    }, adminToken);
+    // CASH-01: rekonsiliasiKas juga gagal saat PEMBAYARAN hilang
+    const reconNoPembSheet = env.invokePost('reconcileCash', {
+      targetKas: 150000,
+      kategori: 'Selisih Kembalian',
+      alasan: 'Rekonsiliasi saat sheet PEMBAYARAN hilang'
+    }, adminToken);
+    expect(() => env.ctx.ensureReconciliationPaymentRow(env.ss, 'REKONSILIASI-TEST-0001', '2026-12-30 10:00:00', 1000, 'test', false)).toThrow(/PEMBAYARAN/);
+    env.ss.getSheetByName = origGetSheetByName;
+
+    expect(cancelNoPembSheet.success).toBe(false);
+    expect(cancelNoPembSheet.code).toBe('MISSING_PAYMENT_SHEET');
+    expect(reconNoPembSheet.success).toBe(false);
+    expect(reconNoPembSheet.code).toBe('MISSING_PAYMENT_SHEET');
+
+    // CASH-01: ensureReconciliationPaymentRow gagal setelah RIWAYAT PEMBAYARAN di-append -> rollback baris RIWAYAT
+    const riwRowsBeforeReconFail = shRiw.getLastRow();
+    const origEnsureReconPemb = env.ctx.ensureReconciliationPaymentRow;
+    env.ctx.ensureReconciliationPaymentRow = () => {
+      throw new Error('Simulasi gagal tulis PEMBAYARAN rekonsiliasi');
+    };
+    const reconFailRb = env.invokePost('reconcileCash', {
+      targetKas: 130000,
+      kategori: 'Selisih Kembalian',
+      alasan: 'Uji rollback rekonsiliasi kas gagal',
+      noTransaksi: 'REKONSILIASI-RB-TEST-01'
+    }, adminToken);
+    env.ctx.ensureReconciliationPaymentRow = origEnsureReconPemb;
+
+    expect(reconFailRb.success).toBe(false);
+    expect(reconFailRb.code).toBe('RECON_FAILED');
+    expect(reconFailRb.rollbackSucceeded).toBe(true);
+    expect(shRiw.getLastRow()).toBe(riwRowsBeforeReconFail);
+
+    // Rekonsiliasi sukses (AUDIT-05)
+    const reconOk = env.invokePost('reconcileCash', {
+      targetKas: 130000,
+      kategori: 'Selisih Kembalian',
+      alasan: 'Penyesuaian selisih kas kecil terverifikasi',
+      noTransaksi: 'REKONSILIASI-OK-TEST-01'
+    }, adminToken);
+    expect(reconOk.success).toBe(true);
+
+    // Cancel payment valid (AUDIT-05)
+    const cancelOk = env.invokePost('cancelPayment', {
+      noTransaksi: 'TRX-G001-0001',
+      alasan: 'Pembatalan valid dengan nominal dan metode cocok',
+      expectedJumlahBayar: 120000,
+      expectedMetode: 'Transfer'
+    }, adminToken);
+    expect(cancelOk.success).toBe(true);
+
+    // PAY-CANCEL-02: Retry saat PEMBAYARAN belum sinkron -> LEDGER_MISMATCH
+    const pembG001Row = shPemb.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'TRX-G001-0001') + 1;
+    expect(pembG001Row).toBeGreaterThan(1);
+    shPemb.getRange(pembG001Row, 8).setValue('CICILAN');
+    const retryMismatch = env.ctx.batalkanPembayaran('TRX-G001-0001', 'Retry pembatalan cek ledger', { username: 'admin', role: 'admin' }, false);
+    expect(retryMismatch.success).toBe(false);
+    expect(retryMismatch.code).toBe('LEDGER_MISMATCH');
+
+    // Pulihkan status PEMBAYARAN ke DIBATALKAN -> retry sukses alreadyProcessed
+    shPemb.getRange(pembG001Row, 8).setValue('DIBATALKAN');
+    const retryMatch = env.ctx.batalkanPembayaran('TRX-G001-0001', 'Retry pembatalan ledger cocok', { username: 'admin', role: 'admin' }, false);
+    expect(retryMatch.success).toBe(true);
+    expect(retryMatch.alreadyProcessed).toBe(true);
+
+    // RESET-01: RIWAYAT PEMBAYARAN hilang -> tolak reset meter
+    env.ss.getSheetByName = (name: string) => (name === 'RIWAYAT PEMBAYARAN' ? null : origGetSheetByName(name));
+    const resetNoRiw = env.invokePost('resetMeter', {
+      id: 'G002',
+      actionId: 'RST-G002-NORIW',
+      periode: activePeriode,
+      expectedMeterKini: 25,
+      alasan: 'Coba reset tanpa sheet RIWAYAT PEMBAYARAN'
+    }, adminToken);
+    env.ss.getSheetByName = origGetSheetByName;
+    expect(resetNoRiw.success).toBe(false);
+    expect(resetNoRiw.code).toBe('MISSING_RIWAYAT_SHEET');
+
+    // RESET-02: hapusFotoMeterDrive_ gagal ({ ok: false }) -> photoDeleteWarning & antrean AIR_PHOTO_CLEANUP_QUEUE
+    props.deleteProperty('AIR_PHOTO_CLEANUP_QUEUE');
+    const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: false, fileId: 'mock', error: 'Drive timeout reset' });
+    const resetPhotoFail = env.invokePost('resetMeter', {
+      id: 'G002',
+      actionId: 'RST-G002-PHOTOFAIL',
+      periode: activePeriode,
+      expectedMeterKini: 25,
+      alasan: 'Reset valid namun hapus foto gagal di Drive'
+    }, adminToken);
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(resetPhotoFail.success).toBe(true);
+    expect(resetPhotoFail.photoDeleteWarning).toBeTruthy();
+    const qAfterReset = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    expect(qAfterReset.some((item: any) => item.source === 'resetMeter' && item.customerId === 'G002')).toBe(true);
+
+    // DELETE-02: deleteCustomerApi gagal saat menghapus INPUT METER -> rollback DATA PELANGGAN & foto tidak dihapus
+    expect(env.invokePost('saveMeter', { id: 'G002', meterKini: 28, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-G002-2' }, petugasToken).success).toBe(true);
+    const custRowsBeforeDelFail = shPel.getLastRow();
+    const trashedBeforeCommit: string[] = [];
+    env.ctx.hapusFotoMeterDrive_ = (u: string) => {
+      trashedBeforeCommit.push(String(u));
+      return { ok: true, fileId: 'mock', error: '' };
+    };
+    const origInpDeleteRow = shInput.deleteRow.bind(shInput);
+    shInput.deleteRow = () => {
+      throw new Error('Simulasi gagal hapus baris INPUT METER');
+    };
+    const delFailRb = env.invokePost('deleteCustomer', {
+      id: 'G002',
+      force: true,
+      alasan: 'Hapus paksa pelanggan G002 uji rollback gagal meter'
+    }, adminToken);
+    shInput.deleteRow = origInpDeleteRow;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(delFailRb.success).toBe(false);
+    expect(delFailRb.code).toBe('DELETE_CUSTOMER_FAILED');
+    expect(delFailRb.rollbackSucceeded).toBe(true);
+    expect(shPel.getLastRow()).toBe(custRowsBeforeDelFail);
+    expect(trashedBeforeCommit).toEqual([]);
+
+    // DELETE-01: deleteCustomerApi sukses tetapi hapusFotoMeterDrive_ mengembalikan { ok: false }
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: false, fileId: 'mock', error: 'Drive permission denied' });
+    const delPhotoFail = env.invokePost('deleteCustomer', {
+      id: 'G002',
+      force: true,
+      alasan: 'Hapus paksa pelanggan G002 dengan gagal hapus foto'
+    }, adminToken);
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(delPhotoFail.success).toBe(true);
+    expect(delPhotoFail.photoDeleteWarning).toBeTruthy();
+    const qAfterDel = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    expect(qAfterDel.some((item: any) => item.source === 'deleteCustomer' && item.customerId === 'G002')).toBe(true);
+
+    // Tutup periode (AUDIT-05)
+    const rolloverOk = env.invokePost('rolloverPeriod', {
+      periodeSebelum: activePeriode,
+      periodeBaru: 'Januari 2027'
+    }, adminToken);
+    expect(rolloverOk.success).toBe(true);
+
+    // AUDIT-05: verifikasi seluruh aksi kritis tercatat di AUDIT_LOG
+    const auditActionsLogged = new Set(
+      shAudit.getDataRange().getValues().slice(1).map((r: any[]) => String(r[4]).replace(/^'/, ''))
+    );
+    for (const expectedAction of ['deleteCustomer', 'cancelPayment', 'resetMeter', 'revisePayment', 'reconcileCash', 'rolloverPeriod']) {
+      expect(auditActionsLogged.has(expectedAction)).toBe(true);
+    }
+
+    // AUDIT-01: gagal tulis AUDIT_LOG -> auditWarning + antrean AIR_AUDIT_RETRY_QUEUE + auto-flush saat tulis berikutnya
+    props.deleteProperty('AIR_AUDIT_RETRY_QUEUE');
+    const origAuditAppend = shAudit.appendRow.bind(shAudit);
+    shAudit.appendRow = () => {
+      throw new Error('Simulasi gangguan sementara AUDIT_LOG');
+    };
+    const addWhileAuditDown = env.invokePost('addCustomer', {
+      id: 'G003',
+      nama: 'Warga Retry Audit',
+      meterAwal: 0,
+      tunggakan: 0
+    }, adminToken);
+    shAudit.appendRow = origAuditAppend;
+    expect(addWhileAuditDown.success).toBe(true);
+    expect(addWhileAuditDown.auditWarning).toBeTruthy();
+    const pendingAuditQ = JSON.parse(String(props.getProperty('AIR_AUDIT_RETRY_QUEUE') || '[]'));
+    expect(pendingAuditQ.length).toBe(1);
+    expect(pendingAuditQ[0].entityId).toBe('G003');
+
+    // Tulis audit berikutnya harus mem-flush entri G003 dan mengosongkan antrean
+    const flushedWriteOk = env.ctx.tulisAudit_({
+      requestId: 'REQ-FLUSH-AUDIT-1',
+      username: 'admin',
+      role: 'admin',
+      aksi: 'updateSettings',
+      entityType: 'SETTINGS',
+      entityId: 'SETTING'
+    });
+    expect(flushedWriteOk).toBe(true);
+    expect(props.getProperty('AIR_AUDIT_RETRY_QUEUE')).toBeNull();
+    const auditAfterFlush = shAudit.getDataRange().getValues().slice(1).map((r: any[]) => String(r[6]).replace(/^'/, ''));
+    expect(auditAfterFlush).toContain('G003');
+
+    // AUDIT-03: paginasi offset & hasMore di getAuditLogs
+    for (let idx = 0; idx < 25; idx++) {
+      env.ctx.tulisAudit_({
+        requestId: `REQ-PAGE-${idx}`,
+        username: 'admin',
+        role: 'admin',
+        aksi: 'updateSettings',
+        entityType: 'SETTINGS',
+        entityId: `PAG-${idx}`
+      });
+    }
+    const page1 = env.invokePost('getAuditLogs', { limit: 20, offset: 0 }, adminToken);
+    const page2 = env.invokePost('getAuditLogs', { limit: 20, offset: 20 }, adminToken);
+    expect(page1.success).toBe(true);
+    expect(page1.logs.length).toBe(20);
+    expect(page1.hasMore).toBe(true);
+    expect(page1.offset).toBe(0);
+    expect(page2.success).toBe(true);
+    expect(page2.offset).toBe(20);
+    expect(page2.logs.length).toBeGreaterThan(0);
+    expect(page1.logs[0].requestId).not.toBe(page2.logs[0].requestId);
+
+    // AUDIT-05: resetSemuaDataOperasional_ mempertahankan AUDIT_LOG
+    const auditCountBeforeReset = shAudit.getLastRow();
+    env.ctx.resetSemuaDataOperasional_(env.ss, { includeArchives: false, deletePhotos: false });
+    expect(shAudit.getLastRow()).toBe(auditCountBeforeReset);
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

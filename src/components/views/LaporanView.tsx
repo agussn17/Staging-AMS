@@ -235,8 +235,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
     return matchesSearch && matchesStatus;
   });
 
-  const recordsToExport =
-    searchTerm.trim() || statusFilter !== 'ALL' ? filteredRecords : activeMeters;
+  const hasActiveFilter = Boolean(searchTerm.trim() || statusFilter !== 'ALL');
 
   // Export Excel for selected period (includes Laporan Rekap + Transaksi Pembayaran sheets)
   const handleExportExcel = async () => {
@@ -246,10 +245,17 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
       await exportLaporanPeriodToExcel(
         activeSettings,
         activeCustomers,
-        recordsToExport,
+        activeMeters,
         activeTxs,
         selectedReport.isActive ? undefined : sourceLabel
       );
+      if (hasActiveFilter) {
+        onShowToast?.(
+          'Mengekspor laporan lengkap seluruh periode (mengabaikan filter tampilan).',
+          'info',
+          'Filter Tampilan Diabaikan'
+        );
+      }
       onShowToast?.(
         `Laporan Excel periode ${displayPeriode} berhasil diunduh (.xlsx).`,
         'success',
@@ -311,10 +317,17 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
       exportLaporanToPDF(
         activeSettings,
         activeCustomers,
-        recordsToExport,
+        activeMeters,
         activeTxs,
         selectedReport.isActive ? undefined : { subtitle: sourceLabel }
       );
+      if (hasActiveFilter) {
+        onShowToast?.(
+          'Mengekspor laporan lengkap seluruh periode (mengabaikan filter tampilan).',
+          'info',
+          'Filter Tampilan Diabaikan'
+        );
+      }
       onShowToast?.(
         `Laporan PDF periode ${displayPeriode} berhasil diunduh (.pdf).`,
         'success',
@@ -446,7 +459,16 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
               <span>Download PDF</span>
             </button>
             <button
-              onClick={() => setIsPrintModalOpen(true)}
+              onClick={() => {
+                if (hasActiveFilter) {
+                  onShowToast?.(
+                    'Menampilkan laporan lengkap seluruh periode (mengabaikan filter tampilan).',
+                    'info',
+                    'Filter Tampilan Diabaikan'
+                  );
+                }
+                setIsPrintModalOpen(true);
+              }}
               className="bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
               title="Buka pratinjau dokumen A4 siap cetak & tanda tangan"
             >
@@ -986,7 +1008,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
         <ReportPrintModal
           settings={activeSettings}
           customers={activeCustomers}
-          meterRecords={recordsToExport}
+          meterRecords={activeMeters}
           transactions={activeTxs}
           subtitle={selectedReport.isActive ? undefined : sourceLabel}
           onClose={() => setIsPrintModalOpen(false)}

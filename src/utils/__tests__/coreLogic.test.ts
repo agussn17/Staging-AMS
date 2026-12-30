@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { extractDriveFileId, formatPeriode, formatTanggal, isSafeImageSrc, isSafeMeterPhotoRef, isValidGasWebAppUrl, sanitizeSpreadsheetFormulaValue } from '../formatters';
+import { extractDriveFileId, formatPeriode, formatTanggal, generateWhatsAppMessage, isSafeImageSrc, isSafeMeterPhotoRef, isValidGasWebAppUrl, sanitizeSpreadsheetFormulaValue } from '../formatters';
 import { hashPasswordLocal, hashPasswordSha256, normalizeUserRole, validateNewPassword, verifyLocalUserPassword } from '../auth';
 import { parseCashReconciliationInput, summarizeCashBreakdown } from '../../components/modals/CashReconciliationModal';
 import { periodNameToKey, reconstructReportForMonthKey, shiftMonthKey } from '../periodReports';
@@ -5181,6 +5181,49 @@ describe('AMS audit remediation regressions (API v3, S6-S8, AMS-12/13/14)', () =
     expect(isSafeImageSrc('https://evil.example.com/pixel.png')).toBeUndefined();
     expect(isSafeImageSrc('https://drive.google.com.evil.example/img.png')).toBeUndefined();
     expect(isSafeImageSrc('http://drive.google.com/thumbnail?id=123')).toBeUndefined();
+  });
+
+  it('WA-01: generateWhatsAppMessage displays remaining balance or LUNAS status for billing messages', () => {
+    const base = {
+      namaUsaha: 'Air Desa',
+      namaPelanggan: 'Budi',
+      idPelanggan: 'A001',
+      periode: 'Desember 2026',
+      meterLalu: 10,
+      meterKini: 20,
+      pemakaian: 10,
+      tarif: 10000,
+      biayaAir: 100000,
+      tunggakanLalu: 0,
+      totalTagihan: 100000
+    };
+
+    const legacyUnpaid = generateWhatsAppMessage(base);
+    expect(legacyUnpaid).toContain('*TOTAL TAGIHAN :');
+    expect(legacyUnpaid).not.toContain('Sudah Dibayar');
+    expect(legacyUnpaid).not.toContain('SISA TAGIHAN');
+
+    const unpaidExplicit = generateWhatsAppMessage({ ...base, sudahDibayar: 0, sisaTunggakan: 100000 });
+    expect(unpaidExplicit).toContain('*TOTAL TAGIHAN :');
+    expect(unpaidExplicit).not.toContain('Sudah Dibayar');
+
+    const partial = generateWhatsAppMessage({ ...base, sudahDibayar: 40000, sisaTunggakan: 60000 });
+    expect(partial).toContain('Total Tagihan :');
+    expect(partial).toContain('Sudah Dibayar :');
+    expect(partial).toContain('40.000');
+    expect(partial).toContain('*SISA TAGIHAN :');
+    expect(partial).toContain('60.000');
+    expect(partial).not.toContain('BUKTI PEMBAYARAN');
+
+    const paidFull = generateWhatsAppMessage({ ...base, sudahDibayar: 100000, sisaTunggakan: 0 });
+    expect(paidFull).toContain('Total Tagihan :');
+    expect(paidFull).toContain('Sudah Dibayar :');
+    expect(paidFull).toContain('*STATUS : LUNAS ✅*');
+    expect(paidFull).not.toContain('SISA TAGIHAN');
+
+    const usageOnly = generateWhatsAppMessage({ ...base, sudahDibayar: 40000, sisaTunggakan: 60000, usageOnly: true });
+    expect(usageOnly).toContain('*RINCIAN PEMAKAIAN AIR*');
+    expect(usageOnly).not.toContain('SISA TAGIHAN');
   });
 });
 

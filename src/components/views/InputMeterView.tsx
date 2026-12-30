@@ -325,6 +325,8 @@ export const InputMeterView: React.FC<InputMeterViewProps> = ({
       biayaAir: rec.biayaAir,
       tunggakanLalu: rec.tunggakanLalu,
       totalTagihan: rec.totalTagihan,
+      sudahDibayar: Math.max(0, Number(rec.terbayar) || 0),
+      sisaTunggakan: Math.max(0, Number(rec.sisaTagihan) || 0),
       namaBankRek: settings.namaBankRek,
       catatan: settings.catatanStruk,
       usageOnly: isPencatat

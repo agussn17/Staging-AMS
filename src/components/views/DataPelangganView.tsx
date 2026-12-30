@@ -298,6 +298,8 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
       biayaAir: meter ? meter.biayaAir : 0,
       tunggakanLalu: meter ? meter.tunggakanLalu : c.tunggakan,
       totalTagihan: meter ? meter.totalTagihan : c.tunggakan,
+      sudahDibayar: meter ? Math.max(0, Number(meter.terbayar) || 0) : 0,
+      sisaTunggakan: meter ? Math.max(0, Number(meter.sisaTagihan) || 0) : Math.max(0, Number(c.tunggakan) || 0),
       namaBankRek: settings.namaBankRek,
       catatan: settings.catatanStruk,
       usageOnly: isPencatat

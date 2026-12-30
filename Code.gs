@@ -257,31 +257,161 @@ function safeAuditValue_(val) {
   return escapeFormulaCell_(out);
 }
 
+var AIR_AUDIT_RETRY_QUEUE_KEY = "AIR_AUDIT_RETRY_QUEUE";
+var AIR_AUDIT_RETRY_MAX_ITEMS = 30;
+var AIR_PHOTO_CLEANUP_QUEUE_KEY = "AIR_PHOTO_CLEANUP_QUEUE";
+var AIR_PHOTO_CLEANUP_MAX_ITEMS = 50;
+
+function enqueueFailedPhotoCleanup_(fotoRef, customerId, source, errMsg) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY);
+    var queue = [];
+    if (raw) {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.length) queue = parsed;
+      } catch (eParsePhotoQ) {
+        queue = [];
+      }
+    }
+    queue.push({
+      fotoRef: String(fotoRef || "").slice(0, 300),
+      customerId: String(customerId || "").slice(0, 80),
+      source: String(source || "").slice(0, 60),
+      error: String(errMsg || "Gagal menghapus foto Drive.").slice(0, 240),
+      ts: Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
+    });
+    if (queue.length > AIR_PHOTO_CLEANUP_MAX_ITEMS) {
+      queue = queue.slice(queue.length - AIR_PHOTO_CLEANUP_MAX_ITEMS);
+    }
+    props.setProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY, JSON.stringify(queue));
+    return true;
+  } catch (eSavePhotoQ) {
+    console.error("Gagal menyimpan antrean pembersihan foto Drive: " + eSavePhotoQ);
+    return false;
+  }
+}
+
+function appendAuditRow_(sheet, entry, tsOverride) {
+  var e = entry || {};
+  var ts = tsOverride || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+  var row = [
+    ts,
+    safeAuditValue_(e.requestId || ""),
+    safeAuditValue_(e.username || "system"),
+    safeAuditValue_(e.role || ""),
+    safeAuditValue_(e.aksi || ""),
+    safeAuditValue_(e.entityType || ""),
+    safeAuditValue_(e.entityId || ""),
+    safeAuditValue_(e.sebelum),
+    safeAuditValue_(e.sesudah),
+    safeAuditValue_(e.alasan || ""),
+    safeAuditValue_(e.meta)
+  ];
+  sheet.appendRow(row);
+  sheet.getRange(sheet.getLastRow(), 1).setNumberFormat("@").setValue(ts);
+}
+
+function enqueueFailedAuditLog_(entry, ts) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+    var queue = [];
+    if (raw) {
+      try {
+        var parsed = JSON.parse(raw);
+        if (parsed && parsed.length) queue = parsed;
+      } catch (eParseAuditQ) {
+        queue = [];
+      }
+    }
+    var e = entry || {};
+    queue.push({
+      ts: ts || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss"),
+      requestId: String(e.requestId || "").slice(0, 120),
+      username: String(e.username || "system").slice(0, 80),
+      role: String(e.role || "").slice(0, 40),
+      aksi: String(e.aksi || "").slice(0, 80),
+      entityType: String(e.entityType || "").slice(0, 60),
+      entityId: String(e.entityId || "").slice(0, 120),
+      sebelum: safeAuditValue_(e.sebelum).slice(0, 500),
+      sesudah: safeAuditValue_(e.sesudah).slice(0, 500),
+      alasan: String(e.alasan || "").slice(0, 300),
+      meta: safeAuditValue_(e.meta).slice(0, 500)
+    });
+    if (queue.length > AIR_AUDIT_RETRY_MAX_ITEMS) {
+      queue = queue.slice(queue.length - AIR_AUDIT_RETRY_MAX_ITEMS);
+    }
+    props.setProperty(AIR_AUDIT_RETRY_QUEUE_KEY, JSON.stringify(queue));
+    return true;
+  } catch (eSaveAuditQ) {
+    console.error("Gagal menyimpan antrean retry AUDIT_LOG: " + eSaveAuditQ);
+    return false;
+  }
+}
+
+function flushPendingAuditLogs_(sheet) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+    if (!raw) return 0;
+    var queue = [];
+    try {
+      var parsed = JSON.parse(raw);
+      if (parsed && parsed.length) queue = parsed;
+    } catch (eParseFlushQ) {
+      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+      return 0;
+    }
+    if (!queue.length) {
+      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+      return 0;
+    }
+    var flushed = 0;
+    var remaining = [];
+    for (var qi = 0; qi < queue.length; qi++) {
+      var item = queue[qi];
+      if (!item) continue;
+      if (remaining.length > 0) {
+        remaining.push(item);
+        continue;
+      }
+      try {
+        appendAuditRow_(sheet, item, item.ts);
+        flushed++;
+      } catch (eFlushRow) {
+        remaining.push(item);
+      }
+    }
+    if (remaining.length > 0) {
+      props.setProperty(AIR_AUDIT_RETRY_QUEUE_KEY, JSON.stringify(remaining));
+    } else {
+      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+    }
+    return flushed;
+  } catch (eFlushAuditQ) {
+    console.error("Gagal memproses antrean retry AUDIT_LOG: " + eFlushAuditQ);
+    return 0;
+  }
+}
+
 function tulisAudit_(entry) {
+  var e = entry || {};
+  var ts = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
   try {
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     var sheet = ensureAuditLogSheet_(ss);
-    if (!sheet) return false;
-    var e = entry || {};
-    var ts = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
-    var row = [
-      ts,
-      safeAuditValue_(e.requestId || ""),
-      safeAuditValue_(e.username || "system"),
-      safeAuditValue_(e.role || ""),
-      safeAuditValue_(e.aksi || ""),
-      safeAuditValue_(e.entityType || ""),
-      safeAuditValue_(e.entityId || ""),
-      safeAuditValue_(e.sebelum),
-      safeAuditValue_(e.sesudah),
-      safeAuditValue_(e.alasan || ""),
-      safeAuditValue_(e.meta)
-    ];
-    sheet.appendRow(row);
-    sheet.getRange(sheet.getLastRow(), 1).setNumberFormat("@").setValue(ts);
+    if (!sheet) {
+      enqueueFailedAuditLog_(e, ts);
+      return false;
+    }
+    flushPendingAuditLogs_(sheet);
+    appendAuditRow_(sheet, e, ts);
     return true;
   } catch (errAudit) {
     console.error("Gagal menulis AUDIT_LOG: " + errAudit);
+    enqueueFailedAuditLog_(e, ts);
     return false;
   }
 }
@@ -1587,6 +1717,14 @@ function batalCatatMeter(idPelanggan, alasan, opts) {
   var resetCache = null;
   var resetTargetUpper = String(idPelanggan || "").trim().toUpperCase();
   var sheetRiwayatReset = ss.getSheetByName("RIWAYAT PEMBAYARAN");
+  if (!sheetRiwayatReset) {
+    return {
+      success: false,
+      status: "error",
+      code: "MISSING_RIWAYAT_SHEET",
+      message: "Sheet RIWAYAT PEMBAYARAN tidak ditemukan! Pembatalan catatan meter dihentikan demi konsistensi idempotensi."
+    };
+  }
 
   // F-03: Idempotensi permanen via penanda RST-MTR-<actionId> di RIWAYAT PEMBAYARAN (tahan kedaluwarsa cache 6 jam)
   if (resetLogId && sheetRiwayatReset && sheetRiwayatReset.getLastRow() >= 2) {
@@ -1801,10 +1939,21 @@ function batalCatatMeter(idPelanggan, alasan, opts) {
   }
 
   // Hapus foto lama HANYA setelah seluruh perubahan sheet & penanda permanen berhasil
+  var resetPhotoDeleteWarning = "";
+  var resetPhotoDeleteError = "";
   if (oldFotoBatal) {
     try {
-      hapusFotoMeterDrive_(oldFotoBatal);
-    } catch (eTrashOldResetFoto) {}
+      var resetPhotoDelRes = hapusFotoMeterDrive_(oldFotoBatal);
+      if (!resetPhotoDelRes || resetPhotoDelRes.ok === false) {
+        resetPhotoDeleteError = (resetPhotoDelRes && resetPhotoDelRes.error) || "Gagal menghapus foto lama dari Drive.";
+        resetPhotoDeleteWarning = "Catatan meter berhasil direset, tetapi foto lama gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+        enqueueFailedPhotoCleanup_(oldFotoBatal, String(idPelanggan).trim(), "resetMeter", resetPhotoDeleteError);
+      }
+    } catch (eTrashOldResetFoto) {
+      resetPhotoDeleteError = String((eTrashOldResetFoto && eTrashOldResetFoto.message) || eTrashOldResetFoto);
+      resetPhotoDeleteWarning = "Catatan meter berhasil direset, tetapi foto lama gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+      enqueueFailedPhotoCleanup_(oldFotoBatal, String(idPelanggan).trim(), "resetMeter", resetPhotoDeleteError);
+    }
   }
 
   if (resetCache && resetCacheKey) {
@@ -1813,7 +1962,12 @@ function batalCatatMeter(idPelanggan, alasan, opts) {
     } catch (eResetCachePut) {}
   }
   
-  return {
+  var resetAuditMeta = { nama: nama, resetLogId: resetLogId || undefined };
+  if (resetPhotoDeleteError) {
+    resetAuditMeta.photoDeleteFailed = true;
+    resetAuditMeta.photoDeleteError = resetPhotoDeleteError;
+  }
+  var resetResponse = {
     success: true,
     message: "Catatan meter " + nama + " berhasil dibatalkan dan direset ke belum input.",
     _audit: {
@@ -1822,9 +1976,13 @@ function batalCatatMeter(idPelanggan, alasan, opts) {
       sebelum: { meterKini: meterLama, totalTagihan: totalTagihan, sisaTagihan: sisaTagihanSaatIni },
       sesudah: { meterKini: null, tunggakan: tunggakanSetelahBatal },
       alasan: cleanAlasan,
-      meta: { nama: nama, resetLogId: resetLogId || undefined }
+      meta: resetAuditMeta
     }
   };
+  if (resetPhotoDeleteWarning) {
+    resetResponse.photoDeleteWarning = resetPhotoDeleteWarning;
+  }
+  return resetResponse;
 }
 
 function prosesPembayaran(idPelanggan, jumlahBayar, metode, kasir, keterangan, requestedNoTransaksi, clientTs, offlineQueued, kasirUsername, periodeKlien) {
@@ -2583,9 +2741,18 @@ function batalkanPembayaran(noTransaksi, alasan, sessionOrName, allowClosedPerio
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetRiwayat = ss.getSheetByName("RIWAYAT PEMBAYARAN");
   var sheetPelanggan = ss.getSheetByName("DATA PELANGGAN");
+  var sheetPembayaran = ss.getSheetByName("PEMBAYARAN");
   
   if (!sheetRiwayat || !sheetPelanggan) {
     throw new Error("Sheet tidak lengkap!");
+  }
+  if (!sheetPembayaran) {
+    return {
+      success: false,
+      status: "error",
+      code: "MISSING_PAYMENT_SHEET",
+      message: "Sheet PEMBAYARAN tidak ditemukan! Pembatalan pembayaran dihentikan untuk mencegah ketidaksinkronan."
+    };
   }
   
   var dataRiwayat = sheetRiwayat.getDataRange().getValues();
@@ -2615,7 +2782,40 @@ function batalkanPembayaran(noTransaksi, alasan, sessionOrName, allowClosedPerio
   if (rRow === -1) {
     return { success: false, status: "error", message: "Transaksi " + noTransaksi + " tidak ditemukan!" };
   }
+  var cleanNoTrx = String(noTransaksi).trim();
   if (alreadyCancelled) {
+    var retryPembRows = sheetPembayaran.getDataRange().getValues();
+    var retryPembFound = false;
+    var retryPembStatus = "";
+    for (var rp = 1; rp < retryPembRows.length; rp++) {
+      if (String(retryPembRows[rp][0]).trim() === cleanNoTrx) {
+        retryPembFound = true;
+        retryPembStatus = String(retryPembRows[rp][7] || "").trim().toUpperCase();
+        break;
+      }
+    }
+    var oldMethodUpperRetry = oldMethod.toUpperCase();
+    var isInternalEntryRetry = (
+      oldMethodUpperRetry === "PENYESUAIAN" ||
+      oldMethodUpperRetry === "REVISI METER" ||
+      oldMethodUpperRetry === "REVISI PEMBAYARAN"
+    );
+    if (!retryPembFound && !isInternalEntryRetry) {
+      return {
+        success: false,
+        status: "error",
+        code: "MISSING_PAYMENT_ROW",
+        message: "Transaksi " + cleanNoTrx + " berstatus DIBATALKAN di RIWAYAT PEMBAYARAN tetapi tidak ditemukan di sheet PEMBAYARAN. Periksa konsistensi dengan deteksiDivergensiPembayaran()."
+      };
+    }
+    if (retryPembFound && retryPembStatus !== "DIBATALKAN") {
+      return {
+        success: false,
+        status: "error",
+        code: "LEDGER_MISMATCH",
+        message: "Transaksi " + cleanNoTrx + " berstatus DIBATALKAN di RIWAYAT PEMBAYARAN tetapi masih berstatus '" + (retryPembStatus || "-") + "' di sheet PEMBAYARAN. Periksa konsistensi dengan deteksiDivergensiPembayaran()."
+      };
+    }
     return { success: true, alreadyProcessed: true, message: "Transaksi " + noTransaksi + " sudah dibatalkan." };
   }
   if (opts && opts.expectedJumlahBayar !== undefined && opts.expectedJumlahBayar !== null && opts.expectedJumlahBayar !== "") {
@@ -2673,33 +2873,29 @@ function batalkanPembayaran(noTransaksi, alasan, sessionOrName, allowClosedPerio
   var cancelNote = "Dibatalkan oleh " + cancellerName + " (" + cancelTs + "): " + cleanAlasan;
 
   // T4-01: Identifikasi seluruh baris target & ambil snapshot in-memory SEBELUM mutasi multi-sheet.
-  var cleanNoTrx = String(noTransaksi).trim();
-  var sheetPembayaran = ss.getSheetByName("PEMBAYARAN");
   var paymentRowNum = -1;
-  if (sheetPembayaran) {
-    var dataPemb = sheetPembayaran.getDataRange().getValues();
-    for (var pIdx = 1; pIdx < dataPemb.length; pIdx++) {
-      if (String(dataPemb[pIdx][0]).trim() === cleanNoTrx) {
-        paymentRowNum = pIdx + 1;
-        if (String(dataPemb[pIdx][7] || "").trim().toUpperCase() === "DIBATALKAN") {
-          return {
-            success: false,
-            status: "error",
-            code: "POSSIBLE_PARTIAL_CANCEL",
-            message: "Sheet PEMBAYARAN untuk " + cleanNoTrx + " sudah berstatus DIBATALKAN sementara RIWAYAT PEMBAYARAN belum tersinkron. Pembatalan dihentikan untuk mencegah pengembalian tunggakan ganda; jalankan deteksiDivergensiPembayaran() terlebih dahulu."
-          };
-        }
-        break;
+  var dataPemb = sheetPembayaran.getDataRange().getValues();
+  for (var pIdx = 1; pIdx < dataPemb.length; pIdx++) {
+    if (String(dataPemb[pIdx][0]).trim() === cleanNoTrx) {
+      paymentRowNum = pIdx + 1;
+      if (String(dataPemb[pIdx][7] || "").trim().toUpperCase() === "DIBATALKAN") {
+        return {
+          success: false,
+          status: "error",
+          code: "POSSIBLE_PARTIAL_CANCEL",
+          message: "Sheet PEMBAYARAN untuk " + cleanNoTrx + " sudah berstatus DIBATALKAN sementara RIWAYAT PEMBAYARAN belum tersinkron. Pembatalan dihentikan untuk mencegah pengembalian tunggakan ganda; jalankan deteksiDivergensiPembayaran() terlebih dahulu."
+        };
       }
+      break;
     }
-    if (paymentRowNum === -1 && oldMethod !== "PENYESUAIAN" && oldMethod !== "REVISI METER" && oldMethod !== "REVISI PEMBAYARAN") {
-      return {
-        success: false,
-        status: "error",
-        code: "MISSING_PAYMENT_ROW",
-        message: "Baris transaksi " + cleanNoTrx + " tidak ditemukan di sheet PEMBAYARAN. Pembatalan dihentikan untuk mencegah ketidaksinkronan; jalankan deteksiDivergensiPembayaran() terlebih dahulu."
-      };
-    }
+  }
+  if (paymentRowNum === -1 && oldMethod !== "PENYESUAIAN" && oldMethod !== "REVISI METER" && oldMethod !== "REVISI PEMBAYARAN") {
+    return {
+      success: false,
+      status: "error",
+      code: "MISSING_PAYMENT_ROW",
+      message: "Baris transaksi " + cleanNoTrx + " tidak ditemukan di sheet PEMBAYARAN. Pembatalan dihentikan untuk mencegah ketidaksinkronan; jalankan deteksiDivergensiPembayaran() terlebih dahulu."
+    };
   }
 
   var oldTunggakan = null;
@@ -3386,6 +3582,15 @@ function rekonsiliasiKas(targetKas, keterangan, petugas, requestedNoTransaksi, k
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetRiwayat = ss.getSheetByName("RIWAYAT PEMBAYARAN");
   if (!sheetRiwayat) throw new Error("Sheet RIWAYAT PEMBAYARAN tidak ditemukan!");
+  var sheetPembayaranRek = ss.getSheetByName("PEMBAYARAN");
+  if (!sheetPembayaranRek) {
+    return {
+      success: false,
+      status: "error",
+      code: "MISSING_PAYMENT_SHEET",
+      message: "Sheet PEMBAYARAN tidak ditemukan! Rekonsiliasi kas dihentikan untuk mencegah ketidaksinkronan."
+    };
+  }
 
   var data = sheetRiwayat.getDataRange().getValues();
   var noTransaksi = String(requestedNoTransaksi || "").trim();
@@ -3491,27 +3696,48 @@ function rekonsiliasiKas(targetKas, keterangan, petugas, requestedNoTransaksi, k
   var catatanGabung = "[" + cleanKategori + "] " + cleanAlasan;
 
   ensureRiwayatExtendedHeaders_(sheetRiwayat);
-  sheetRiwayat.appendRow([
-    amanSel_(noTransaksi),
-    rekTanggal,
-    "SYS",
-    "Sistem Rekonsiliasi Kas",
-    selisih,
-    0,
-    "PENYESUAIAN",
-    amanSel_(cleanPetugas),
-    serverNowTs,
-    "",
-    amanSel_(catatanGabung),
-    amanSel_(String(kasirUsername || ""))
-  ]);
-  var lastRekRow = sheetRiwayat.getLastRow();
-  sheetRiwayat.getRange(lastRekRow, 2).setNumberFormat("@").setValue(rekTanggal);
-  sheetRiwayat.getRange(lastRekRow, 9).setNumberFormat("@").setValue(serverNowTs);
-  sheetRiwayat.getRange(lastRekRow, 10).setNumberFormat("@").setValue("");
-  ensureReconciliationPaymentRow(ss, noTransaksi, rekTanggal, selisih, catatanGabung, false);
-  
-  SpreadsheetApp.flush();
+  var lastRekRow = -1;
+  try {
+    sheetRiwayat.appendRow([
+      amanSel_(noTransaksi),
+      rekTanggal,
+      "SYS",
+      "Sistem Rekonsiliasi Kas",
+      selisih,
+      0,
+      "PENYESUAIAN",
+      amanSel_(cleanPetugas),
+      serverNowTs,
+      "",
+      amanSel_(catatanGabung),
+      amanSel_(String(kasirUsername || ""))
+    ]);
+    lastRekRow = sheetRiwayat.getLastRow();
+    sheetRiwayat.getRange(lastRekRow, 2).setNumberFormat("@").setValue(rekTanggal);
+    sheetRiwayat.getRange(lastRekRow, 9).setNumberFormat("@").setValue(serverNowTs);
+    sheetRiwayat.getRange(lastRekRow, 10).setNumberFormat("@").setValue("");
+    ensureReconciliationPaymentRow(ss, noTransaksi, rekTanggal, selisih, catatanGabung, false);
+    SpreadsheetApp.flush();
+  } catch (errRecon) {
+    var reconRbOk = true;
+    if (lastRekRow > 1) {
+      try {
+        sheetRiwayat.deleteRow(lastRekRow);
+      } catch (eRbRek) {
+        reconRbOk = false;
+      }
+    }
+    try { SpreadsheetApp.flush(); } catch (eFlushRbRek) {}
+    return {
+      success: false,
+      status: "error",
+      code: "RECON_FAILED",
+      rollbackSucceeded: reconRbOk,
+      message: reconRbOk
+        ? "Rekonsiliasi kas gagal disimpan (" + errRecon + "). Baris RIWAYAT PEMBAYARAN telah dipulihkan."
+        : "Rekonsiliasi kas gagal (" + errRecon + ") dan pemulihan baris RIWAYAT PEMBAYARAN gagal. Segera periksa dengan deteksiDivergensiPembayaran()."
+    };
+  }
   
   return {
     success: true,
@@ -3538,7 +3764,9 @@ function rekonsiliasiKas(targetKas, keterangan, petugas, requestedNoTransaksi, k
 
 function ensureReconciliationPaymentRow(ss, noTransaksi, tanggal, jumlah, keterangan, isCancelled) {
   var sheetPembayaran = ss.getSheetByName("PEMBAYARAN");
-  if (!sheetPembayaran) return;
+  if (!sheetPembayaran) {
+    throw new Error("Sheet PEMBAYARAN tidak ditemukan!");
+  }
   var rows = sheetPembayaran.getDataRange().getValues();
   for (var i = 1; i < rows.length; i++) {
     if (String(rows[i][0]).trim() === String(noTransaksi).trim()) return;
@@ -3564,7 +3792,11 @@ function konfirmasiTutupPeriode() {
     "Apakah Anda yakin ingin melakukan pergantian periode bulanan?\n\n" +
     "- Meter Kini saat ini akan dijadikan Meter Awal bulan depan.\n" +
     "- Sisa tagihan belum lunas akan diakumulasikan menjadi Tunggakan.\n" +
-    "- Sheet Input Meter akan direset untuk pencatatan periode baru.",
+    "- Sheet Input Meter akan direset untuk pencatatan periode baru.\n\n" +
+    "PENTING (Pemeriksaan Perangkat):\n" +
+    "- Menu Spreadsheet ini TIDAK dapat memeriksa antrean offline di HP/browser petugas lain.\n" +
+    "- Pastikan seluruh perangkat sudah online dengan 0 antrean offline, 0 aksi ditolak, dan tidak ada pengajuan revisi pending.\n" +
+    "- Disarankan menutup periode melalui aplikasi web agar pemeriksaan perangkat berjalan otomatis.",
     ui.ButtonSet.YES_NO
   );
   
@@ -4184,7 +4416,53 @@ function dialogRekonsiliasiKas() {
     return;
   }
   try {
-    var r = rekonsiliasiKas(target, alasan, "Admin Kasir", "", kategori, "sheet-owner");
+    var ssRek = SpreadsheetApp.getActiveSpreadsheet();
+    var sheetRiwayatRek = ssRek.getSheetByName("RIWAYAT PEMBAYARAN");
+    var sheetSettingRek = ssRek.getSheetByName("SETTING");
+    var activePeriodRek = sheetSettingRek ? formatPeriodeCode(sheetSettingRek.getRange("B3").getValue()) : "";
+    var activeMonthKeyRek = periodToMonthKeySheet(activePeriodRek);
+    var serverMonthKeyRek = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss").slice(0, 7);
+    var sumMonthKeyRek = activeMonthKeyRek || serverMonthKeyRek;
+    var snapshotTotalKas = 0;
+    if (sheetRiwayatRek && sheetRiwayatRek.getLastRow() >= 2) {
+      var rekRows = sheetRiwayatRek.getDataRange().getValues();
+      for (var rk = 1; rk < rekRows.length; rk++) {
+        var rkMethod = String(rekRows[rk][6] || "").trim().toUpperCase();
+        var rkMonthKey = getTxMonthKeySheet(rekRows[rk][1], rekRows[rk][0]);
+        if (rkMethod !== "DIBATALKAN" && rkMethod !== "REVISI METER" && rkMethod !== "REVISI PEMBAYARAN" &&
+            (!sumMonthKeyRek || rkMonthKey === sumMonthKeyRek)) {
+          snapshotTotalKas += Number(rekRows[rk][4]) || 0;
+        }
+      }
+    }
+    var rawBatasRek = sheetSettingRek ? sheetSettingRek.getRange("B9").getValue() : "";
+    var parsedBatasRek = (rawBatasRek === "" || rawBatasRek === null || rawBatasRek === undefined) ? NaN : Number(rawBatasRek);
+    var batasSelisihRek = (isFinite(parsedBatasRek) && parsedBatasRek >= 0) ? Math.round(parsedBatasRek) : 50000;
+    var selisihPreview = target - snapshotTotalKas;
+    var konfirmasiSelisihBesar = false;
+    if (Math.abs(selisihPreview) > batasSelisihRek) {
+      if (alasan.length < 15) {
+        ui.alert(
+          "⚠️ Selisih Melebihi Batas",
+          "Selisih kas (Rp " + selisihPreview + ") melebihi batas toleransi Rp " + batasSelisihRek +
+          ". Ulangi dengan alasan minimal 15 karakter.",
+          ui.ButtonSet.OK
+        );
+        return;
+      }
+      var confirmLarge = ui.alert(
+        "⚠️ Konfirmasi Selisih Besar",
+        "Total kas tercatat: Rp " + snapshotTotalKas +
+        "\nKas aktual: Rp " + target +
+        "\nSelisih: Rp " + selisihPreview + " (melebihi batas Rp " + batasSelisihRek + ")" +
+        "\n\nLanjutkan pencatatan rekonsiliasi?",
+        ui.ButtonSet.YES_NO
+      );
+      if (confirmLarge !== ui.Button.YES) return;
+      konfirmasiSelisihBesar = true;
+    }
+    var rekIdDialog = "REKONSILIASI-" + Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyyMMdd-HHmmss") + "-" + Utilities.getUuid().slice(0, 8);
+    var r = rekonsiliasiKas(target, alasan, "Admin Kasir", rekIdDialog, kategori, "sheet-owner", konfirmasiSelisihBesar, snapshotTotalKas);
     if (r && r.success === false) {
       ui.alert("❌ Gagal", r.message, ui.ButtonSet.OK);
       return;

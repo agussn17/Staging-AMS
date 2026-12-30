@@ -5836,7 +5836,9 @@ export default function App() {
         noTransaksi: txKey,
         alasan: cleanReason,
         reason: cleanReason,
-        allowClosedPeriod: Boolean(allowClosedPeriod)
+        allowClosedPeriod: Boolean(allowClosedPeriod),
+        expectedJumlahBayar: bayarToRevert,
+        expectedMetode: tx.metode
       }).then((result) => {
         const sameSession = isSameActiveAsyncSession(
           sessionEpochBefore,

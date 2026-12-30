@@ -2788,28 +2788,54 @@ function addCustomerApi(data) {
   }
 
   var status = tunggakan > 0 ? "BELUM LUNAS" : "LUNAS";
-  var custNewRow = sheetPelanggan.getLastRow() + 1;
-  sheetPelanggan.getRange(custNewRow, 1).setNumberFormat("@");
-  sheetPelanggan.getRange(custNewRow, 1, 1, 5).setValues([[safeCell_(id), safeCell_(nama), meterAwal, tunggakan, status]]);
+  var custNewRow = -1;
+  var inputNewRow = -1;
+  var custAppended = false;
+  var inputAppended = false;
+  try {
+    custNewRow = sheetPelanggan.getLastRow() + 1;
+    sheetPelanggan.getRange(custNewRow, 1).setNumberFormat("@");
+    sheetPelanggan.getRange(custNewRow, 1, 1, 5).setValues([[safeCell_(id), safeCell_(nama), meterAwal, tunggakan, status]]);
+    custAppended = true;
 
-  var row = sheetInput.getLastRow() + 1;
-  sheetInput.getRange(row, 1).setNumberFormat("@");
-  sheetInput.getRange(row, 1, 1, 10).setValues([[
-    safeCell_(id),
-    '=IFERROR(VLOOKUP(A' + row + ';\'DATA PELANGGAN\'!$A$2:$E;2;FALSE); "")',
-    '=IFERROR(VLOOKUP(A' + row + ';\'DATA PELANGGAN\'!$A$2:$E;3;FALSE); 0)',
-    "",
-    '=IF(D' + row + '=""; ""; MAX(0; D' + row + '-C' + row + '))',
-    '=SETTING!$B$1',
-    '=IF(E' + row + '=""; ""; E' + row + '*F' + row + ')',
-    '=IFERROR(VLOOKUP(A' + row + ';\'DATA PELANGGAN\'!$A$2:$E;4;FALSE); 0)',
-    '=IF(G' + row + '=""; H' + row + '; G' + row + '+H' + row + ')',
-    '=IF(D' + row + '=""; IF(H' + row + '>0; "BELUM LUNAS"; "BELUM INPUT"); IF(I' + row + '<=0; IF(H' + row + '>0; "BELUM LUNAS"; "LUNAS"); "BELUM LUNAS"))'
-  ]]);
-  if (typeof ensureLaporanRowCapacity_ === "function") {
-    ensureLaporanRowCapacity_(ss, row);
+    inputNewRow = sheetInput.getLastRow() + 1;
+    sheetInput.getRange(inputNewRow, 1).setNumberFormat("@");
+    sheetInput.getRange(inputNewRow, 1, 1, 10).setValues([[
+      safeCell_(id),
+      '=IFERROR(VLOOKUP(A' + inputNewRow + ';\'DATA PELANGGAN\'!$A$2:$E;2;FALSE); "")',
+      '=IFERROR(VLOOKUP(A' + inputNewRow + ';\'DATA PELANGGAN\'!$A$2:$E;3;FALSE); 0)',
+      "",
+      '=IF(D' + inputNewRow + '=""; ""; MAX(0; D' + inputNewRow + '-C' + inputNewRow + '))',
+      '=SETTING!$B$1',
+      '=IF(E' + inputNewRow + '=""; ""; E' + inputNewRow + '*F' + inputNewRow + ')',
+      '=IFERROR(VLOOKUP(A' + inputNewRow + ';\'DATA PELANGGAN\'!$A$2:$E;4;FALSE); 0)',
+      '=IF(G' + inputNewRow + '=""; H' + inputNewRow + '; G' + inputNewRow + '+H' + inputNewRow + ')',
+      '=IF(D' + inputNewRow + '=""; IF(H' + inputNewRow + '>0; "BELUM LUNAS"; "BELUM INPUT"); IF(I' + inputNewRow + '<=0; IF(H' + inputNewRow + '>0; "BELUM LUNAS"; "LUNAS"); "BELUM LUNAS"))'
+    ]]);
+    inputAppended = true;
+    if (typeof ensureLaporanRowCapacity_ === "function") {
+      ensureLaporanRowCapacity_(ss, inputNewRow);
+    }
+    SpreadsheetApp.flush();
+  } catch (errAddCust) {
+    var addRbErrors = [];
+    if (inputAppended && inputNewRow > 1) {
+      try { sheetInput.deleteRow(inputNewRow); } catch (eRbAddInp) { addRbErrors.push("INPUT METER: " + eRbAddInp); }
+    }
+    if (custAppended && custNewRow > 1) {
+      try { sheetPelanggan.deleteRow(custNewRow); } catch (eRbAddCust) { addRbErrors.push("DATA PELANGGAN: " + eRbAddCust); }
+    }
+    try { SpreadsheetApp.flush(); } catch (eRbAddFlush) {}
+    return {
+      success: false,
+      status: "error",
+      code: "ADD_CUSTOMER_FAILED",
+      rollbackSucceeded: addRbErrors.length === 0,
+      message: addRbErrors.length === 0
+        ? "Gagal menambahkan pelanggan ke sheet (" + errAddCust + "). Seluruh baris parsial telah dipulihkan."
+        : "Gagal menambahkan pelanggan (" + errAddCust + ") dan pemulihan sebagian gagal (" + addRbErrors.join("; ") + ")."
+    };
   }
-  SpreadsheetApp.flush();
   return {
     success: true,
     status: "success",
@@ -4909,8 +4935,24 @@ function submitRevisionRequestApi_(data, session) {
   }
 
   var dataLama = serverDataLama || stripDataImages_(safeParseJsonObj_(data && data.dataLama));
-  var dataBaru = stripDataImages_(safeParseJsonObj_(data && data.dataBaru));
+  var rawDataBaru = safeParseJsonObj_(data && data.dataBaru);
+  var dataBaru = stripDataImages_(rawDataBaru);
   if (tipe === "REVISI_METER") {
+    // F-06: Kontrak eksplisit — perubahan foto meter belum didukung melalui jalur pengajuan revisi
+    var hasRawFotoUrl = rawDataBaru && Object.prototype.hasOwnProperty.call(rawDataBaru, "fotoUrl") && rawDataBaru.fotoUrl !== undefined;
+    var hasRawFotoMeter = rawDataBaru && Object.prototype.hasOwnProperty.call(rawDataBaru, "fotoMeter") && rawDataBaru.fotoMeter !== undefined;
+    if (hasRawFotoUrl || hasRawFotoMeter) {
+      var rawFotoVal = String(hasRawFotoUrl ? rawDataBaru.fotoUrl : rawDataBaru.fotoMeter).trim();
+      var oldFotoVal = String(dataLama.fotoUrl || dataLama.fotoMeter || "").trim();
+      if (rawFotoVal !== oldFotoVal) {
+        return {
+          success: false,
+          status: "error",
+          code: "PHOTO_REVISION_UNSUPPORTED",
+          message: "Perubahan foto meter belum didukung melalui jalur pengajuan revisi; ubah foto langsung melalui Admin."
+        };
+      }
+    }
     var reqMeterLalu = dataBaru.meterLalu !== undefined && dataBaru.meterLalu !== "" && dataBaru.meterLalu !== null
       ? Number(dataBaru.meterLalu)
       : Number(dataLama.meterLalu);
@@ -5148,7 +5190,8 @@ function approveRevisionRequestApi_(data, session) {
       execRes = batalCatatMeter(existingObj.targetId, combinedReason, {
         periode: existingObj.periode || undefined,
         expectedMeterKini: expectedResetKini,
-        actionId: idAjuan
+        actionId: idAjuan,
+        petugas: adminName
       });
     } else if (existingObj.tipe === "REVISI_BAYAR") {
       var oldDataRevPay = existingObj.dataLama || {};

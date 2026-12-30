@@ -1387,24 +1387,28 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(Number(shPel.getRange(2, 4).getValue())).toBe(100000);
     const shRiw = env.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
     const shPemb = env.ss.getSheetByName('PEMBAYARAN')!;
-    expect(String(shRiw.getRange(2, 7).getValue())).toBe('DIBATALKAN');
+    const canRiwRow = shRiw.getDataRange().getValues().find((r: any[]) => String(r[0]) === 'TRX-V9-CAN-0001');
+    expect(String(canRiwRow?.[6])).toBe('DIBATALKAN');
     expect(String(shPemb.getRange(2, 8).getValue())).toBe('DIBATALKAN');
 
-    // F6-01: [pending-saldo] tidak menimpa saldo jika ada transaksi lebih baru untuk pelanggan sama
+    // F6-01 (legacy superseded): bila baris lama [pending-saldo] sudah terlanjur didahului transaksi lebih baru,
+    // retry transaksi lama tidak boleh menimpa saldo terbaru (F-02 kini juga mencegah transaksi baru saat masih pending).
     expect(env.invokePost('processPayment', {
       noTransaksi: 'TRX-V9-PEND-001',
       idPelanggan: 'A002',
       jumlahBayar: 30000,
       metode: 'Tunai'
     }, petugasToken).success).toBe(true);
-    // Suntik penanda [pending-saldo] pada TRX-V9-PEND-001 (baris 3)
-    shRiw.getRange(3, 11).setValue('Uji crash [pending-saldo]');
     expect(env.invokePost('processPayment', {
       noTransaksi: 'TRX-V9-NEWER-01',
       idPelanggan: 'A002',
       jumlahBayar: 20000,
       metode: 'Tunai'
     }, petugasToken).success).toBe(true);
+    // Suntik penanda [pending-saldo] historis pada TRX-V9-PEND-001
+    const pendRiwRowNum = shRiw.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'TRX-V9-PEND-001') + 1;
+    expect(pendRiwRowNum).toBeGreaterThan(1);
+    shRiw.getRange(pendRiwRowNum, 11).setValue('Uji crash [pending-saldo]');
     const retrySuperseded = env.invokePost('processPayment', {
       noTransaksi: 'TRX-V9-PEND-001',
       idPelanggan: 'A002',
@@ -1517,6 +1521,294 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     }, adminToken);
     expect(overSyncRes.success).toBe(false);
     expect(overSyncRes.code).toBe('SYNC_LIMIT_EXCEEDED');
+  });
+
+  it('18. Fault-Injection & Recovery Alur Inti (F-01 s.d. F-06): rollback revisi/reset/tambah pelanggan, blokir pending-saldo, idempotensi permanen RST-MTR, kebijakan pelanggan terhapus, & kontrak foto revisi', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken, user: adminUser } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petugasToken, user: petugasUser } = env.loginAs('petugas1', 'PetugasPass#123');
+    const activePeriode = 'Desember 2026';
+
+    const shPel = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shRiw = env.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
+
+    // Seed pelanggan F001 dengan foto Drive & meter awal 10 -> kini 20 (tagihan 190.000)
+    expect(env.invokePost('addCustomer', { id: 'F001', nama: 'Warga Core 1', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
+    const saveF001 = env.invokePost('saveMeter', {
+      id: 'F001',
+      meterKini: 20,
+      periode: activePeriode,
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'MTR-F001-INIT'
+    }, petugasToken);
+    expect(saveF001.success).toBe(true);
+    expect(saveF001.fotoUrl).toBeTruthy();
+    const oldFotoUrl = saveF001.fotoUrl;
+
+    // ------------------------------------------------------------------
+    // F-01: revisiMeterPelanggan gagal saat append RIWAYAT PEMBAYARAN
+    // -> INPUT METER, DATA PELANGGAN, & foto lama wajib utuh (tidak ditrash!)
+    // ------------------------------------------------------------------
+    const trashedDuringF01: string[] = [];
+    const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
+    env.ctx.hapusFotoMeterDrive_ = (u: string) => {
+      trashedDuringF01.push(String(u));
+    };
+    const origRiwAppend = shRiw.appendRow.bind(shRiw);
+    let failNextRiwAppend = true;
+    shRiw.appendRow = (row: any[]) => {
+      if (failNextRiwAppend) {
+        throw new Error('Simulasi gagal tulis RIWAYAT PEMBAYARAN');
+      }
+      return origRiwAppend(row);
+    };
+
+    const revFail = env.ctx.revisiMeterPelanggan(
+      'F001',
+      25,
+      'Uji rollback revisi meter saat riwayat gagal',
+      'Admin',
+      12,
+      'ACT-F01-FAIL',
+      '', // coba hapus foto lama
+      false,
+      { periode: activePeriode, expectedMeterKini: 20 }
+    );
+    failNextRiwAppend = false;
+    shRiw.appendRow = origRiwAppend;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(revFail.success).toBe(false);
+    expect(revFail.code).toBe('REVISE_METER_FAILED');
+    expect(revFail.rollbackSucceeded).toBe(true);
+    expect(Number(shPel.getRange(2, 3).getValue())).toBe(10); // meterAwal dipulihkan
+    expect(Number(shPel.getRange(2, 4).getValue())).toBe(190000); // tunggakan dipulihkan
+    expect(Number(shInput.getRange(2, 4).getValue())).toBe(20); // meterKini dipulihkan
+    expect(String(shInput.getRange(2, 11).getValue())).toBe(oldFotoUrl); // foto lama dipulihkan
+    expect(trashedDuringF01).toEqual([]); // foto lama TIDAK dihapus saat rollback
+
+    // Verifikasi idempotensi target ID pada REV-MTR-
+    expect(env.ctx.revisiMeterPelanggan(
+      'F001', 22, 'Revisi valid F001 setelah rollback', 'Admin', undefined, 'ACT-F01-BIND', undefined, false, { periode: activePeriode }
+    ).success).toBe(true);
+    expect(env.invokePost('addCustomer', { id: 'F002', nama: 'Warga Core 2', meterAwal: 5, tunggakan: 100000 }, adminToken).success).toBe(true);
+    const revConflict = env.ctx.revisiMeterPelanggan(
+      'F002', 8, 'Coba pakai actionId sama pada F002', 'Admin', undefined, 'ACT-F01-BIND', undefined, false, { periode: activePeriode }
+    );
+    expect(revConflict.success).toBe(false);
+    expect(revConflict.code).toBe('IDEMPOTENCY_CONFLICT');
+
+    // ------------------------------------------------------------------
+    // F-02: Pembayaran baru B untuk pelanggan dengan [pending-saldo] A
+    // harus DIBLOKIR (PENDING_SALDO_EXISTS), lalu pulih saat A diretry
+    // ------------------------------------------------------------------
+    shRiw.appendRow([
+      'TRX-20261228-PEND001',
+      '2026-12-28 09:00:00',
+      'F002',
+      'Warga Core 2',
+      40000,
+      60000,
+      'Tunai',
+      'Petugas Lapangan',
+      '2026-12-28 09:00:00',
+      '',
+      'Cicilan A crash [pending-saldo]',
+      'petugas1'
+    ]);
+    const payBBlocked = env.invokePost('processPayment', {
+      noTransaksi: 'TRX-20261228-NEWB001',
+      idPelanggan: 'F002',
+      jumlahBayar: 20000,
+      metode: 'Tunai',
+      periode: activePeriode
+    }, petugasToken);
+    expect(payBBlocked.success).toBe(false);
+    expect(payBBlocked.code).toBe('PENDING_SALDO_EXISTS');
+    expect(payBBlocked.pendingNoTransaksi).toBe('TRX-20261228-PEND001');
+    expect(Number(shPel.getRange(3, 4).getValue())).toBe(100000);
+
+    // Retry transaksi A yang tertahan -> saldo tersinkron menjadi 60.000 & penanda berubah [saldo-applied]
+    const payARecover = env.invokePost('processPayment', {
+      noTransaksi: 'TRX-20261228-PEND001',
+      idPelanggan: 'F002',
+      jumlahBayar: 40000,
+      metode: 'Tunai',
+      periode: activePeriode
+    }, petugasToken);
+    expect(payARecover.success).toBe(true);
+    expect(payARecover.alreadyProcessed).toBe(true);
+    expect(Number(shPel.getRange(3, 4).getValue())).toBe(60000);
+
+    // Sekarang pembayaran B berjalan lancar!
+    const payBOk = env.invokePost('processPayment', {
+      noTransaksi: 'TRX-20261228-NEWB001',
+      idPelanggan: 'F002',
+      jumlahBayar: 20000,
+      metode: 'Tunai',
+      periode: activePeriode
+    }, petugasToken);
+    expect(payBOk.success).toBe(true);
+    expect(Number(shPel.getRange(3, 4).getValue())).toBe(40000);
+
+    // ------------------------------------------------------------------
+    // F-03: (a) batalCatatMeter rollback saat RIWAYAT gagal (foto lama utuh!)
+    //       (b) approveRevisionRequest RESET_METER tetap idempoten walau cache 6 jam hilang!
+    // ------------------------------------------------------------------
+    const trashedDuringF03: string[] = [];
+    env.ctx.hapusFotoMeterDrive_ = (u: string) => { trashedDuringF03.push(String(u)); };
+    shRiw.appendRow = () => { throw new Error('Simulasi gagal tulis RST-MTR'); };
+    const resetFailRb = env.ctx.batalCatatMeter('F001', 'Uji rollback batal catat meter', {
+      actionId: 'RST-F03-RB',
+      periode: activePeriode,
+      expectedMeterKini: 22
+    });
+    shRiw.appendRow = origRiwAppend;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(resetFailRb.success).toBe(false);
+    expect(resetFailRb.code).toBe('RESET_METER_FAILED');
+    expect(resetFailRb.rollbackSucceeded).toBe(true);
+    expect(Number(shInput.getRange(2, 4).getValue())).toBe(22);
+    expect(String(shInput.getRange(2, 11).getValue())).toBe(oldFotoUrl);
+    expect(trashedDuringF03).toEqual([]);
+
+    // Buat pengajuan RESET_METER, simulasikan gagal tulis status APPROVED setelah reset berhasil,
+    // lalu hapus ScriptCache (simulasi > 6 jam), lalu retry approve -> wajib sukses via RST-MTR- permanen!
+    const submitResetReq = env.invokePost('submitRevisionRequest', {
+      idAjuan: 'REV-RST-PERM-001',
+      tipe: 'RESET_METER',
+      targetId: 'F001',
+      periode: activePeriode,
+      alasan: 'Reset salah catat meter F001'
+    }, petugasToken);
+    expect(submitResetReq.success).toBe(true);
+
+    const shRev = env.ss.getSheetByName('PENGAJUAN_REVISI')!;
+    const origRevGetRange = shRev.getRange.bind(shRev);
+    let failApproveWrite = true;
+    shRev.getRange = (r: number, c: number, nr?: number, nc?: number) => {
+      const rangeObj = origRevGetRange(r, c, nr, nc);
+      if (failApproveWrite && c === 13 && nc === 4) {
+        const patched: any = {
+          ...rangeObj,
+          setNumberFormat: () => patched,
+          setValues: () => { throw new Error('Simulasi gagal tulis APPROVED'); }
+        };
+        return patched;
+      }
+      return rangeObj;
+    };
+    const approveFirstFail = env.invokePost('approveRevisionRequest', {
+      idAjuan: 'REV-RST-PERM-001',
+      catatanAdmin: 'Setujui reset pertama'
+    }, adminToken);
+    failApproveWrite = false;
+    shRev.getRange = origRevGetRange;
+    expect(approveFirstFail.success).toBe(false);
+    // Meter sudah tereset & penanda permanen RST-MTR- sudah tertulis
+    expect(String(shInput.getRange(2, 4).getValue() || '')).toBe('');
+    expect(shRiw.getDataRange().getValues().some((r: any[]) => String(r[0]) === 'RST-MTR-REV-RST-PERM-001')).toBe(true);
+
+    // Simulasikan cache 6 jam kedaluwarsa (hapus key AIR_RESET_)
+    env.ctx.CacheService.getScriptCache().remove('AIR_RESET_REVRSTPERM001');
+    env.ctx.CacheService.getScriptCache().remove('AIR_RESET_REV-RST-PERM-001');
+
+    // Retry approve -> harus sukses (bukan STALE_METER!) dan menandai APPROVED
+    const approveRetryOk = env.invokePost('approveRevisionRequest', {
+      idAjuan: 'REV-RST-PERM-001',
+      catatanAdmin: 'Retry setujui setelah cache habis'
+    }, adminToken);
+    expect(approveRetryOk.success).toBe(true);
+    expect(approveRetryOk.executionResult.alreadyProcessed).toBe(true);
+    expect(String(shRev.getRange(2, 13).getValue())).toBe('APPROVED');
+
+    // ------------------------------------------------------------------
+    // F-04: addCustomerApi gagal saat menulis INPUT METER -> rollback DATA PELANGGAN
+    // ------------------------------------------------------------------
+    const custCountBefore = shPel.getLastRow();
+    const inpCountBefore = shInput.getLastRow();
+    const origInpGetRange = shInput.getRange.bind(shInput);
+    shInput.getRange = (r: number, c: number, nr?: number, nc?: number) => {
+      const rangeObj = origInpGetRange(r, c, nr, nc);
+      if (r === inpCountBefore + 1 && c === 1 && nc === 10) {
+        return {
+          ...rangeObj,
+          setValues: () => { throw new Error('Simulasi gagal tulis INPUT METER'); }
+        };
+      }
+      return rangeObj;
+    };
+    const addFail = env.invokePost('addCustomer', {
+      id: 'F004',
+      nama: 'Gagal Input Meter',
+      meterAwal: 0,
+      tunggakan: 0
+    }, adminToken);
+    shInput.getRange = origInpGetRange;
+
+    expect(addFail.success).toBe(false);
+    expect(addFail.code).toBe('ADD_CUSTOMER_FAILED');
+    expect(addFail.rollbackSucceeded).toBe(true);
+    expect(shPel.getLastRow()).toBe(custCountBefore); // 0 baris yatim!
+    expect(shInput.getLastRow()).toBe(inpCountBefore);
+
+    // ------------------------------------------------------------------
+    // F-05: Transaksi pelanggan yang sudah dihapus -> non-Admin ditolak,
+    // Admin diizinkan dengan missingCustomerWarning & _audit.meta.customerMissing
+    // ------------------------------------------------------------------
+    // Hapus baris pelanggan F002 di master agar TRX-20261228-NEWB001 menjadi yatim master
+    const f002RowIdx = shPel.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'F002') + 1;
+    expect(f002RowIdx).toBeGreaterThan(1);
+    shPel.deleteRow(f002RowIdx);
+
+    const nonAdminCancelOrphan = env.ctx.batalkanPembayaran(
+      'TRX-20261228-NEWB001',
+      'Coba batal oleh petugas',
+      petugasUser,
+      false
+    );
+    expect(nonAdminCancelOrphan.success).toBe(false);
+
+    const adminCancelOrphan = env.ctx.batalkanPembayaran(
+      'TRX-20261228-NEWB001',
+      'Koreksi admin histori pelanggan terhapus',
+      adminUser,
+      false
+    );
+    expect(adminCancelOrphan.success).toBe(true);
+    expect(adminCancelOrphan.missingCustomerWarning).toBe(true);
+    expect(adminCancelOrphan._audit.meta.customerMissing).toBe(true);
+
+    // ------------------------------------------------------------------
+    // F-06: submitRevisionRequest REVISI_METER menolak perubahan fotoUrl/fotoMeter secara eksplisit
+    // ------------------------------------------------------------------
+    expect(env.invokePost('addCustomer', { id: 'F006', nama: 'Warga Foto Rev', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('saveMeter', { id: 'F006', meterKini: 20, periode: activePeriode, actionId: 'MTR-F006-1' }, petugasToken).success).toBe(true);
+
+    const photoRevDataUrl = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoMeter: VALID_PNG_DATA_URL },
+      alasan: 'Coba ubah foto meter lewat ajuan revisi'
+    }, petugasToken);
+    expect(photoRevDataUrl.success).toBe(false);
+    expect(photoRevDataUrl.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    const photoRevUrl = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoUrl: 'https://drive.google.com/file/d/FAKE123/view' },
+      alasan: 'Coba ubah URL foto lewat ajuan revisi'
+    }, petugasToken);
+    expect(photoRevUrl.success).toBe(false);
+    expect(photoRevUrl.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Verifikasi akhir: deteksiDivergensiPembayaran bersih pada baris valid & tanpa error rumus baru
+    expect(env.findFormulaErrors()).toEqual([]);
   });
 });
 

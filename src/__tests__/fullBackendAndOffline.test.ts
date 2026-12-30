@@ -2177,8 +2177,8 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
       expect(auditActionsLogged.has(expectedAction)).toBe(true);
     }
 
-    // AUDIT-01: gagal tulis AUDIT_LOG -> auditWarning + antrean AIR_AUDIT_RETRY_QUEUE + auto-flush saat tulis berikutnya
-    props.deleteProperty('AIR_AUDIT_RETRY_QUEUE');
+    // AUDIT-01: gagal tulis AUDIT_LOG -> auditWarning + antrean chunked AIR_AUDIT_RETRY_* + auto-flush saat tulis berikutnya
+    env.ctx.writePendingAuditChunks_(props, []);
     const origAuditAppend = shAudit.appendRow.bind(shAudit);
     shAudit.appendRow = () => {
       throw new Error('Simulasi gangguan sementara AUDIT_LOG');
@@ -2192,7 +2192,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     shAudit.appendRow = origAuditAppend;
     expect(addWhileAuditDown.success).toBe(true);
     expect(addWhileAuditDown.auditWarning).toBeTruthy();
-    const pendingAuditQ = JSON.parse(String(props.getProperty('AIR_AUDIT_RETRY_QUEUE') || '[]'));
+    const pendingAuditQ = env.ctx.readPendingAuditLogs_(props);
     expect(pendingAuditQ.length).toBe(1);
     expect(pendingAuditQ[0].entityId).toBe('G003');
 
@@ -2206,7 +2206,8 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
       entityId: 'SETTING'
     });
     expect(flushedWriteOk).toBe(true);
-    expect(props.getProperty('AIR_AUDIT_RETRY_QUEUE')).toBeNull();
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(0);
+    expect(props.getProperty('AIR_AUDIT_RETRY_INDEX')).toBeNull();
     const auditAfterFlush = shAudit.getDataRange().getValues().slice(1).map((r: any[]) => String(r[6]).replace(/^'/, ''));
     expect(auditAfterFlush).toContain('G003');
 
@@ -2236,6 +2237,267 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     const auditCountBeforeReset = shAudit.getLastRow();
     env.ctx.resetSemuaDataOperasional_(env.ss, { includeArchives: false, deletePhotos: false });
     expect(shAudit.getLastRow()).toBe(auditCountBeforeReset);
+  });
+
+  it('20. Fault-Injection Tindak Lanjut Commit 4de3f3fd (AUDIT-RETRY-01..03, CASH-01 Dual-Ledger, DELETE-02 Posisi/Format/Revisi)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petugasToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const activePeriode = 'Desember 2026';
+
+    const shPel = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shPemb = env.ss.getSheetByName('PEMBAYARAN')!;
+    const shRiw = env.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
+    const shRev = env.ss.getSheetByName('PENGAJUAN_REVISI')!;
+    const shAudit = env.ss.getSheetByName('AUDIT_LOG')!;
+    const props = env.ctx.PropertiesService.getScriptProperties();
+
+    // ------------------------------------------------------------------
+    // AUDIT-RETRY-01: Worker retry antrean foto (sukses dihapus, gagal dipertahankan + attempts naik, dipanggil backup harian)
+    // ------------------------------------------------------------------
+    props.deleteProperty('AIR_PHOTO_CLEANUP_QUEUE');
+    expect(env.ctx.enqueueFailedPhotoCleanup_('https://drive.google.com/file/d/FILE_OK_1/view', 'C001', 'deleteCustomer', 'Timeout')).toBe(true);
+    expect(env.ctx.enqueueFailedPhotoCleanup_('https://drive.google.com/file/d/FILE_FAIL_2/view', 'C002', 'resetMeter', 'Permission denied')).toBe(true);
+
+    const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
+    env.ctx.hapusFotoMeterDrive_ = (ref: string) => {
+      if (String(ref).includes('FILE_OK_1')) return { ok: true, fileId: 'FILE_OK_1', error: '' };
+      return { ok: false, fileId: 'FILE_FAIL_2', error: 'Still denied' };
+    };
+    const retrySummary = env.ctx.processFailedPhotoCleanupQueue_(10);
+    expect(retrySummary.processed).toBe(2);
+    expect(retrySummary.deletedCount).toBe(1);
+    expect(retrySummary.remainingCount).toBe(1);
+
+    const remainingPhotos = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    expect(remainingPhotos.length).toBe(1);
+    expect(remainingPhotos[0].customerId).toBe('C002');
+    expect(remainingPhotos[0].attempts).toBe(1);
+    expect(remainingPhotos[0].error).toBe('Still denied');
+    expect(remainingPhotos[0].lastTriedAt).toBeTruthy();
+
+    // Backup harian otomatis ikut memproses antrean foto dan mengosongkannya saat Drive pulih
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: true, fileId: 'FILE_FAIL_2', error: '' });
+    const dailyRes = env.ctx.buatBackupHarianOtomatis();
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(dailyRes.success).toBe(true);
+    expect(dailyRes.photoCleanup.deletedCount).toBe(1);
+    expect(dailyRes.photoCleanup.remainingCount).toBe(0);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE')).toBeNull();
+
+    // ------------------------------------------------------------------
+    // AUDIT-RETRY-02: Chunking aman <7000 byte & overflow/error penyimpanan terlihat tanpa buang item lama
+    // ------------------------------------------------------------------
+    env.ctx.writePendingAuditChunks_(props, []);
+    props.deleteProperty('AIR_AUDIT_RETRY_OVERFLOW');
+    const padStr = 'X'.repeat(300);
+    for (let i = 0; i < 12; i++) {
+      const ok = env.ctx.enqueueFailedAuditLog_({
+        requestId: `REQ-CHUNK-${i}`,
+        username: 'admin',
+        role: 'admin',
+        aksi: 'updateCustomer',
+        entityType: 'CUSTOMER',
+        entityId: `CH-${i}`,
+        sebelum: padStr,
+        sesudah: padStr,
+        alasan: 'Uji chunking antrean audit log agar tidak melebihi 9KB',
+        meta: padStr
+      }, '2026-12-30 10:00:00');
+      expect(ok).toBe(true);
+    }
+    const chunkKeys: string[] = JSON.parse(String(props.getProperty('AIR_AUDIT_RETRY_INDEX') || '[]'));
+    expect(chunkKeys.length).toBeGreaterThanOrEqual(2);
+    for (const k of chunkKeys) {
+      const rawVal = String(props.getProperty(k) || '');
+      expect(Buffer.byteLength(rawVal, 'utf8')).toBeLessThanOrEqual(7000);
+    }
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(12);
+
+    // Simulasi setProperty gagal saat enqueue dari doPost -> auditQueueError & warning jelas, chunk lama tidak terhapus
+    const origAuditAppend = shAudit.appendRow.bind(shAudit);
+    const origGetScriptProps = env.ctx.PropertiesService.getScriptProperties;
+    shAudit.appendRow = () => { throw new Error('Sheet audit sibuk'); };
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetScriptProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k.startsWith('AIR_AUDIT_RETRY_C_') || k === 'AIR_AUDIT_RETRY_INDEX') {
+            throw new Error('Quota ScriptProperties habis');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    const addAuditQueueFail = env.invokePost('addCustomer', {
+      id: 'OVF1',
+      nama: 'Warga Overflow Audit',
+      meterAwal: 0,
+      tunggakan: 0
+    }, adminToken);
+    shAudit.appendRow = origAuditAppend;
+    env.ctx.PropertiesService.getScriptProperties = origGetScriptProps;
+
+    expect(addAuditQueueFail.success).toBe(true);
+    expect(addAuditQueueFail.auditQueueError).toBe(true);
+    expect(String(addAuditQueueFail.auditWarning)).toContain('gagal masuk antrean retry');
+    // 12 item lama tetap utuh (tidak terbuang diam-diam)
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(12);
+    const ovInfo = JSON.parse(String(props.getProperty('AIR_AUDIT_RETRY_OVERFLOW') || '{}'));
+    expect(ovInfo.count).toBe(1);
+    expect(ovInfo.reason).toBe('STORAGE_ERROR');
+
+    // Flush harus memasukkan seluruh 12 item dan membersihkan index + chunk
+    expect(env.ctx.flushPendingAuditLogs_(shAudit)).toBe(12);
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(0);
+    expect(props.getProperty('AIR_AUDIT_RETRY_INDEX')).toBeNull();
+
+    // ------------------------------------------------------------------
+    // AUDIT-RETRY-03: Kegagalan format timestamp pasca-append TIDAK menggandakan baris & dedup requestId saat flush
+    // ------------------------------------------------------------------
+    const origAuditGetRange = shAudit.getRange.bind(shAudit);
+    shAudit.getRange = (r: number, c: number, nr?: number, nc?: number) => {
+      const rangeObj = origAuditGetRange(r, c, nr, nc);
+      if (c === 1 && (!nr || nr === 1) && (!nc || nc === 1)) {
+        return {
+          ...rangeObj,
+          setNumberFormat: () => { throw new Error('Simulasi timeout format timestamp pasca-append'); }
+        };
+      }
+      return rangeObj;
+    };
+    const partialAppendOk = env.ctx.tulisAudit_({
+      requestId: 'REQ-PARTIAL-APPEND-01',
+      username: 'admin',
+      role: 'admin',
+      aksi: 'updateSettings',
+      entityType: 'SETTINGS',
+      entityId: 'SETTING'
+    });
+    shAudit.getRange = origAuditGetRange;
+    expect(partialAppendOk).toBe(true);
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(0);
+    const partialMatches = shAudit.getDataRange().getValues().slice(1).filter((r: any[]) => String(r[1]).replace(/^'/, '') === 'REQ-PARTIAL-APPEND-01');
+    expect(partialMatches.length).toBe(1);
+
+    // Paksa antrean memuat requestId yang sudah ada di AUDIT_LOG -> flush wajib deduplikasi
+    expect(env.ctx.enqueueFailedAuditLog_({
+      requestId: 'REQ-PARTIAL-APPEND-01',
+      username: 'admin',
+      role: 'admin',
+      aksi: 'updateSettings',
+      entityType: 'SETTINGS',
+      entityId: 'SETTING'
+    }, '2026-12-30 10:05:00')).toBe(true);
+    expect(env.ctx.flushPendingAuditLogs_(shAudit)).toBe(0);
+    expect(env.ctx.readPendingAuditLogs_(props).length).toBe(0);
+    const afterDedupMatches = shAudit.getDataRange().getValues().slice(1).filter((r: any[]) => String(r[1]).replace(/^'/, '') === 'REQ-PARTIAL-APPEND-01');
+    expect(afterDedupMatches.length).toBe(1);
+
+    // ------------------------------------------------------------------
+    // CASH-01: Fault-injection setelah KEDUA ledger (RIWAYAT PEMBAYARAN & PEMBAYARAN) berubah -> keduanya pulih!
+    // ------------------------------------------------------------------
+    const riwBeforeDualRb = shRiw.getLastRow();
+    const pembBeforeDualRb = shPemb.getLastRow();
+    const origFlush = env.ctx.SpreadsheetApp.flush;
+    let throwOnFirstFlush = true;
+    env.ctx.SpreadsheetApp.flush = () => {
+      if (throwOnFirstFlush) {
+        throwOnFirstFlush = false;
+        throw new Error('Simulasi crash flush setelah kedua ledger rekonsiliasi tertulis');
+      }
+      return origFlush();
+    };
+    const reconDualRb = env.invokePost('reconcileCash', {
+      targetKas: 25000,
+      kategori: 'Selisih Kembalian',
+      alasan: 'Uji rollback dua ledger rekonsiliasi kas',
+      noTransaksi: 'REKONSILIASI-DUAL-RB-01'
+    }, adminToken);
+    env.ctx.SpreadsheetApp.flush = origFlush;
+
+    expect(reconDualRb.success).toBe(false);
+    expect(reconDualRb.code).toBe('RECON_FAILED');
+    expect(reconDualRb.rollbackSucceeded).toBe(true);
+    expect(shRiw.getLastRow()).toBe(riwBeforeDualRb);
+    expect(shPemb.getLastRow()).toBe(pembBeforeDualRb);
+    expect(shRiw.getDataRange().getValues().some((r: any[]) => String(r[0]).trim() === 'REKONSILIASI-DUAL-RB-01')).toBe(false);
+    expect(shPemb.getDataRange().getValues().some((r: any[]) => String(r[0]).trim() === 'REKONSILIASI-DUAL-RB-01')).toBe(false);
+
+    // ------------------------------------------------------------------
+    // DELETE-02: Fault-injection setelah DATA PELANGGAN, INPUT METER, & PENGAJUAN_REVISI berubah
+    // -> posisi baris asli, format angka kustom, & status PENDING pengajuan revisi pulih penuh!
+    // ------------------------------------------------------------------
+    expect(env.invokePost('addCustomer', { id: 'D001', nama: 'Warga Atas', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('addCustomer', { id: 'D002', nama: 'Warga Tengah', meterAwal: 20, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('addCustomer', { id: 'D003', nama: 'Warga Bawah', meterAwal: 30, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('saveMeter', { id: 'D002', meterKini: 25, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-D002-1' }, petugasToken).success).toBe(true);
+
+    const d002CustRowBefore = shPel.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'D002') + 1;
+    const d002MeterRowBefore = shInput.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'D002') + 1;
+    expect(d002CustRowBefore).toBeGreaterThan(1);
+    expect(d002MeterRowBefore).toBeGreaterThan(1);
+
+    // Set format kustom agar rollback terbukti memulihkan format asli
+    shPel.getRange(d002CustRowBefore, 4).setNumberFormat('#,##0');
+    shInput.getRange(d002MeterRowBefore, 7).setNumberFormat('Rp #,##0');
+
+    // Ajukan revisi PENDING untuk D002
+    const submitRevD002 = env.invokePost('submitRevisionRequest', {
+      idAjuan: 'REV-D002-RB-01',
+      tipe: 'REVISI_METER',
+      targetId: 'D002',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 20, meterKini: 26 },
+      alasan: 'Koreksi meter D002 untuk uji rollback hapus pelanggan'
+    }, petugasToken);
+    expect(submitRevD002.success).toBe(true);
+    const revRowD002 = shRev.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'REV-D002-RB-01') + 1;
+    expect(revRowD002).toBeGreaterThan(1);
+    expect(String(shRev.getRange(revRowD002, 13).getValue())).toBe('PENDING');
+
+    const trashedOnRollback: string[] = [];
+    env.ctx.hapusFotoMeterDrive_ = (u: string) => {
+      trashedOnRollback.push(String(u));
+      return { ok: true, fileId: 'mock', error: '' };
+    };
+    throwOnFirstFlush = true;
+    env.ctx.SpreadsheetApp.flush = () => {
+      if (throwOnFirstFlush) {
+        throwOnFirstFlush = false;
+        throw new Error('Simulasi crash flush setelah hapus 2 sheet dan ubah PENGAJUAN_REVISI');
+      }
+      return origFlush();
+    };
+    const delMidRb = env.invokePost('deleteCustomer', {
+      id: 'D002',
+      force: true,
+      alasan: 'Uji rollback posisi baris, format, dan pengajuan revisi'
+    }, adminToken);
+    env.ctx.SpreadsheetApp.flush = origFlush;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(delMidRb.success).toBe(false);
+    expect(delMidRb.code).toBe('DELETE_CUSTOMER_FAILED');
+    expect(delMidRb.rollbackSucceeded).toBe(true);
+
+    // Posisi baris asli pulih persis di antara D001 dan D003
+    const d002CustRowAfter = shPel.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'D002') + 1;
+    const d002MeterRowAfter = shInput.getDataRange().getValues().findIndex((r: any[]) => String(r[0]) === 'D002') + 1;
+    expect(d002CustRowAfter).toBe(d002CustRowBefore);
+    expect(d002MeterRowAfter).toBe(d002MeterRowBefore);
+
+    // Format angka kustom pulih
+    expect(shPel.getRange(d002CustRowAfter, 4).getNumberFormat()).toBe('#,##0');
+    expect(shInput.getRange(d002MeterRowAfter, 7).getNumberFormat()).toBe('Rp #,##0');
+
+    // Status PENGAJUAN_REVISI kembali PENDING (tidak tertinggal REJECTED)
+    expect(String(shRev.getRange(revRowD002, 13).getValue())).toBe('PENDING');
+
+    // Foto tidak dihapus saat rollback
+    expect(trashedOnRollback).toEqual([]);
   });
 });
 

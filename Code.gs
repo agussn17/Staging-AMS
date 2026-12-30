@@ -30,6 +30,7 @@ function onOpen() {
     .addItem("⚡ Sinkronkan Ulang Semua Data", "sinkronkanSemuaData")
     .addItem("📂 Rapikan Folder Drive (BANYU_DATA)", "rapikanFolderDriveBanyu")
     .addItem("🧹 Bersihkan Foto Arsip (>12 Bulan)", "dialogBersihkanFotoArsipLama")
+    .addItem("🗑️ Proses Ulang Foto Gagal Hapus", "dialogProsesAntreanFotoGagalHapus")
     .addSeparator()
     .addItem("👥 Cek / Setup Sheet Pengguna (USERS)", "bukaAtauSetupSheetUsers")
     .addItem("🛠️ Setup / Format Ulang Sheet (Aman)", "setupSemuaSheet")
@@ -258,39 +259,160 @@ function safeAuditValue_(val) {
 }
 
 var AIR_AUDIT_RETRY_QUEUE_KEY = "AIR_AUDIT_RETRY_QUEUE";
-var AIR_AUDIT_RETRY_MAX_ITEMS = 30;
+var AIR_AUDIT_RETRY_INDEX_KEY = "AIR_AUDIT_RETRY_INDEX";
+var AIR_AUDIT_RETRY_CHUNK_PREFIX = "AIR_AUDIT_RETRY_C_";
+var AIR_AUDIT_RETRY_OVERFLOW_KEY = "AIR_AUDIT_RETRY_OVERFLOW";
+var AIR_AUDIT_RETRY_CHUNK_MAX_BYTES = 7000;
+var AIR_AUDIT_RETRY_MAX_CHUNKS = 20;
 var AIR_PHOTO_CLEANUP_QUEUE_KEY = "AIR_PHOTO_CLEANUP_QUEUE";
+var AIR_PHOTO_CLEANUP_OVERFLOW_KEY = "AIR_PHOTO_CLEANUP_OVERFLOW";
 var AIR_PHOTO_CLEANUP_MAX_ITEMS = 50;
+var AIR_PHOTO_CLEANUP_MAX_BYTES = 7000;
+var _lastAuditEnqueueError = "";
+
+function utf8ByteLen_(str) {
+  try {
+    return unescape(encodeURIComponent(String(str || ""))).length;
+  } catch (eLen) {
+    return String(str || "").length * 3;
+  }
+}
+
+function getLastAuditEnqueueError_() {
+  return _lastAuditEnqueueError || "";
+}
+
+function readPhotoCleanupQueue_(props) {
+  var raw = props.getProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY);
+  if (!raw) return [];
+  try {
+    var parsed = JSON.parse(raw);
+    return (parsed && parsed.length) ? parsed : [];
+  } catch (eParsePhotoQ) {
+    return [];
+  }
+}
 
 function enqueueFailedPhotoCleanup_(fotoRef, customerId, source, errMsg) {
   try {
     var props = PropertiesService.getScriptProperties();
-    var raw = props.getProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY);
-    var queue = [];
-    if (raw) {
-      try {
-        var parsed = JSON.parse(raw);
-        if (parsed && parsed.length) queue = parsed;
-      } catch (eParsePhotoQ) {
-        queue = [];
-      }
-    }
-    queue.push({
-      fotoRef: String(fotoRef || "").slice(0, 300),
-      customerId: String(customerId || "").slice(0, 80),
-      source: String(source || "").slice(0, 60),
-      error: String(errMsg || "Gagal menghapus foto Drive.").slice(0, 240),
+    var queue = readPhotoCleanupQueue_(props);
+    var entry = {
+      fotoRef: String(fotoRef || "").slice(0, 220),
+      customerId: String(customerId || "").slice(0, 60),
+      source: String(source || "").slice(0, 40),
+      error: String(errMsg || "Gagal menghapus foto Drive.").slice(0, 160),
+      attempts: 0,
       ts: Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
-    });
-    if (queue.length > AIR_PHOTO_CLEANUP_MAX_ITEMS) {
-      queue = queue.slice(queue.length - AIR_PHOTO_CLEANUP_MAX_ITEMS);
+    };
+    var nextQueue = queue.concat([entry]);
+    if (nextQueue.length > AIR_PHOTO_CLEANUP_MAX_ITEMS || utf8ByteLen_(JSON.stringify(nextQueue)) > AIR_PHOTO_CLEANUP_MAX_BYTES) {
+      props.setProperty(AIR_PHOTO_CLEANUP_OVERFLOW_KEY, JSON.stringify({
+        reason: "QUEUE_FULL",
+        lastCustomerId: entry.customerId,
+        lastSource: entry.source,
+        lastTs: entry.ts
+      }));
+      console.error("Antrean pembersihan foto penuh; item baru dicatat ke overflow: " + entry.fotoRef);
+      return false;
     }
-    props.setProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY, JSON.stringify(queue));
+    props.setProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY, JSON.stringify(nextQueue));
     return true;
   } catch (eSavePhotoQ) {
     console.error("Gagal menyimpan antrean pembersihan foto Drive: " + eSavePhotoQ);
     return false;
   }
+}
+
+function processFailedPhotoCleanupQueue_(maxBatch) {
+  var batchLimit = Math.max(1, Math.min(50, Math.floor(Number(maxBatch) || 20)));
+  var result = {
+    processed: 0,
+    deletedCount: 0,
+    remainingCount: 0,
+    errors: []
+  };
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var queue = readPhotoCleanupQueue_(props);
+    if (!queue.length) return result;
+    var remaining = [];
+    var nowTs = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+    for (var i = 0; i < queue.length; i++) {
+      var item = queue[i];
+      if (!item || !item.fotoRef) continue;
+      if (result.processed >= batchLimit) {
+        remaining.push(item);
+        continue;
+      }
+      result.processed++;
+      var delRes = null;
+      var delErr = "";
+      try {
+        delRes = hapusFotoMeterDrive_(item.fotoRef);
+        if (!delRes || delRes.ok === false) {
+          delErr = (delRes && delRes.error) || "Gagal menghapus foto Drive.";
+        }
+      } catch (eRetryDel) {
+        delErr = String((eRetryDel && eRetryDel.message) || eRetryDel);
+      }
+      if (!delErr) {
+        result.deletedCount++;
+      } else {
+        item.attempts = (Number(item.attempts) || 0) + 1;
+        item.lastTriedAt = nowTs;
+        item.error = delErr.slice(0, 160);
+        remaining.push(item);
+        result.errors.push(item.customerId + ": " + item.error);
+      }
+    }
+    if (remaining.length > 0) {
+      props.setProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY, JSON.stringify(remaining));
+    } else {
+      props.deleteProperty(AIR_PHOTO_CLEANUP_QUEUE_KEY);
+      props.deleteProperty(AIR_PHOTO_CLEANUP_OVERFLOW_KEY);
+    }
+    result.remainingCount = remaining.length;
+    return result;
+  } catch (eProcPhotoQ) {
+    result.errors.push(String((eProcPhotoQ && eProcPhotoQ.message) || eProcPhotoQ));
+    console.error("Gagal memproses antrean pembersihan foto Drive: " + eProcPhotoQ);
+    return result;
+  }
+}
+
+function prosesAntreanFotoGagalHapus() {
+  var lock = LockService.getScriptLock();
+  var hasLock = false;
+  try {
+    hasLock = lock.tryLock(10000);
+    if (!hasLock) {
+      return { success: false, retryable: true, message: "Server sedang sibuk. Coba lagi sesaat." };
+    }
+    var summary = processFailedPhotoCleanupQueue_(30);
+    return {
+      success: summary.errors.length === 0 || summary.deletedCount > 0,
+      processed: summary.processed,
+      deletedCount: summary.deletedCount,
+      remainingCount: summary.remainingCount,
+      errors: summary.errors,
+      message: "Diproses: " + summary.processed + ", berhasil dihapus: " + summary.deletedCount + ", tersisa: " + summary.remainingCount + "."
+    };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (eRelPQ) {}
+    }
+  }
+}
+
+function dialogProsesAntreanFotoGagalHapus() {
+  var ui = SpreadsheetApp.getUi();
+  var res = prosesAntreanFotoGagalHapus();
+  ui.alert(
+    res.remainingCount === 0 ? "✅ Antrean Foto Bersih" : "ℹ️ Hasil Retry Foto Drive",
+    res.message + (res.errors && res.errors.length ? "\n\nCatatan error:\n- " + res.errors.slice(0, 5).join("\n- ") : ""),
+    ui.ButtonSet.OK
+  );
 }
 
 function appendAuditRow_(sheet, entry, tsOverride) {
@@ -310,42 +432,193 @@ function appendAuditRow_(sheet, entry, tsOverride) {
     safeAuditValue_(e.meta)
   ];
   sheet.appendRow(row);
-  sheet.getRange(sheet.getLastRow(), 1).setNumberFormat("@").setValue(ts);
+  // AUDIT-RETRY-03: kegagalan pemformatan pasca-append tidak boleh memicu throw / retry duplikat
+  try {
+    sheet.getRange(sheet.getLastRow(), 1).setNumberFormat("@").setValue(ts);
+  } catch (eFmtAuditTs) {
+    console.warn("Format teks timestamp AUDIT_LOG gagal (baris sudah tersimpan): " + eFmtAuditTs);
+  }
+}
+
+function readPendingAuditChunkKeys_(props) {
+  var rawIdx = props.getProperty(AIR_AUDIT_RETRY_INDEX_KEY);
+  if (!rawIdx) return [];
+  try {
+    var parsed = JSON.parse(rawIdx);
+    return (parsed && parsed.length) ? parsed : [];
+  } catch (eIdx) {
+    return [];
+  }
+}
+
+function readPendingAuditLogs_(props) {
+  var targetProps = props || PropertiesService.getScriptProperties();
+  var items = [];
+  var chunkKeys = readPendingAuditChunkKeys_(targetProps);
+  for (var ck = 0; ck < chunkKeys.length; ck++) {
+    var rawChunk = targetProps.getProperty(chunkKeys[ck]);
+    if (!rawChunk) continue;
+    try {
+      var parsedChunk = JSON.parse(rawChunk);
+      if (parsedChunk && parsedChunk.length) {
+        for (var ci = 0; ci < parsedChunk.length; ci++) {
+          if (parsedChunk[ci]) items.push(parsedChunk[ci]);
+        }
+      }
+    } catch (eParseC) {}
+  }
+  // Kompatibilitas mundur dengan kunci tunggal legacy jika masih ada
+  var legacyRaw = targetProps.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+  if (legacyRaw) {
+    try {
+      var legacyArr = JSON.parse(legacyRaw);
+      if (legacyArr && legacyArr.length) {
+        for (var li = 0; li < legacyArr.length; li++) {
+          if (legacyArr[li]) items.push(legacyArr[li]);
+        }
+      }
+    } catch (eParseLeg) {}
+  }
+  return items;
+}
+
+function recordAuditQueueOverflow_(props, reason, entry, errMsg) {
+  try {
+    var prevCount = 0;
+    var rawOv = props.getProperty(AIR_AUDIT_RETRY_OVERFLOW_KEY);
+    if (rawOv) {
+      try {
+        var parsedOv = JSON.parse(rawOv);
+        prevCount = Number(parsedOv && parsedOv.count) || 0;
+      } catch (eOv) {}
+    }
+    props.setProperty(AIR_AUDIT_RETRY_OVERFLOW_KEY, JSON.stringify({
+      count: prevCount + 1,
+      reason: String(reason || "UNKNOWN"),
+      lastRequestId: String((entry && entry.requestId) || "").slice(0, 80),
+      lastAksi: String((entry && entry.aksi) || "").slice(0, 60),
+      lastError: String(errMsg || "").slice(0, 160),
+      lastTs: Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss")
+    }));
+  } catch (eSaveOv) {
+    console.error("Gagal mencatat overflow AUDIT_LOG: " + eSaveOv);
+  }
+}
+
+function compactAuditEntryForQueue_(entry, ts) {
+  var e = entry || {};
+  return {
+    ts: ts || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss"),
+    requestId: String(e.requestId || "").slice(0, 120),
+    username: String(e.username || "system").slice(0, 80),
+    role: String(e.role || "").slice(0, 40),
+    aksi: String(e.aksi || "").slice(0, 80),
+    entityType: String(e.entityType || "").slice(0, 60),
+    entityId: String(e.entityId || "").slice(0, 120),
+    sebelum: safeAuditValue_(e.sebelum).slice(0, 350),
+    sesudah: safeAuditValue_(e.sesudah).slice(0, 350),
+    alasan: String(e.alasan || "").slice(0, 250),
+    meta: safeAuditValue_(e.meta).slice(0, 350)
+  };
+}
+
+function writePendingAuditChunks_(props, items) {
+  var oldKeys = readPendingAuditChunkKeys_(props);
+  if (!items || !items.length) {
+    for (var okIdx = 0; okIdx < oldKeys.length; okIdx++) {
+      try { props.deleteProperty(oldKeys[okIdx]); } catch (eDelOk) {}
+    }
+    try { props.deleteProperty(AIR_AUDIT_RETRY_INDEX_KEY); } catch (eDelIdx) {}
+    try { props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY); } catch (eDelLeg) {}
+    return { ok: true, chunkCount: 0 };
+  }
+
+  var chunks = [];
+  var current = [];
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i];
+    if (!item) continue;
+    var candidate = current.concat([item]);
+    if (current.length > 0 && utf8ByteLen_(JSON.stringify(candidate)) > AIR_AUDIT_RETRY_CHUNK_MAX_BYTES) {
+      chunks.push(current);
+      if (chunks.length >= AIR_AUDIT_RETRY_MAX_CHUNKS) {
+        return { ok: false, reason: "QUEUE_FULL", error: "Antrean retry AUDIT_LOG penuh (" + AIR_AUDIT_RETRY_MAX_CHUNKS + " chunk)." };
+      }
+      current = [item];
+    } else {
+      current = candidate;
+    }
+  }
+  if (current.length > 0) {
+    if (chunks.length >= AIR_AUDIT_RETRY_MAX_CHUNKS) {
+      return { ok: false, reason: "QUEUE_FULL", error: "Antrean retry AUDIT_LOG penuh (" + AIR_AUDIT_RETRY_MAX_CHUNKS + " chunk)." };
+    }
+    chunks.push(current);
+  }
+
+  var genTag = Date.now().toString(36) + "_" + Math.floor(Math.random() * 10000);
+  var newKeys = [];
+  try {
+    for (var c = 0; c < chunks.length; c++) {
+      var key = AIR_AUDIT_RETRY_CHUNK_PREFIX + genTag + "_" + (c + 1);
+      var serialized = JSON.stringify(chunks[c]);
+      if (utf8ByteLen_(serialized) > AIR_AUDIT_RETRY_CHUNK_MAX_BYTES) {
+        throw new Error("Ukuran chunk audit melebihi batas aman ScriptProperties.");
+      }
+      props.setProperty(key, serialized);
+      newKeys.push(key);
+    }
+    props.setProperty(AIR_AUDIT_RETRY_INDEX_KEY, JSON.stringify(newKeys));
+  } catch (eWriteGen) {
+    // Copy-on-write rollback: hapus chunk baru yang sempat tertulis agar index lama tetap utuh
+    for (var rIdx = 0; rIdx < newKeys.length; rIdx++) {
+      try { props.deleteProperty(newKeys[rIdx]); } catch (eDelNew) {}
+    }
+    return {
+      ok: false,
+      reason: "STORAGE_ERROR",
+      error: String((eWriteGen && eWriteGen.message) || eWriteGen)
+    };
+  }
+
+  for (var d = 0; d < oldKeys.length; d++) {
+    if (newKeys.indexOf(oldKeys[d]) === -1) {
+      try { props.deleteProperty(oldKeys[d]); } catch (eDelStaleC) {}
+    }
+  }
+  try { props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY); } catch (eDelOldLeg) {}
+  return { ok: true, chunkCount: newKeys.length };
 }
 
 function enqueueFailedAuditLog_(entry, ts) {
+  var compact = compactAuditEntryForQueue_(entry, ts);
   try {
     var props = PropertiesService.getScriptProperties();
-    var raw = props.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
-    var queue = [];
-    if (raw) {
-      try {
-        var parsed = JSON.parse(raw);
-        if (parsed && parsed.length) queue = parsed;
-      } catch (eParseAuditQ) {
-        queue = [];
+    var existing = readPendingAuditLogs_(props);
+    // Deduplikasi item yang memiliki requestId sama di antrean
+    if (compact.requestId) {
+      for (var di = 0; di < existing.length; di++) {
+        if (existing[di] && String(existing[di].requestId || "").trim() === compact.requestId) {
+          _lastAuditEnqueueError = "";
+          return true;
+        }
       }
     }
-    var e = entry || {};
-    queue.push({
-      ts: ts || Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss"),
-      requestId: String(e.requestId || "").slice(0, 120),
-      username: String(e.username || "system").slice(0, 80),
-      role: String(e.role || "").slice(0, 40),
-      aksi: String(e.aksi || "").slice(0, 80),
-      entityType: String(e.entityType || "").slice(0, 60),
-      entityId: String(e.entityId || "").slice(0, 120),
-      sebelum: safeAuditValue_(e.sebelum).slice(0, 500),
-      sesudah: safeAuditValue_(e.sesudah).slice(0, 500),
-      alasan: String(e.alasan || "").slice(0, 300),
-      meta: safeAuditValue_(e.meta).slice(0, 500)
-    });
-    if (queue.length > AIR_AUDIT_RETRY_MAX_ITEMS) {
-      queue = queue.slice(queue.length - AIR_AUDIT_RETRY_MAX_ITEMS);
+    var saveRes = writePendingAuditChunks_(props, existing.concat([compact]));
+    if (!saveRes.ok) {
+      _lastAuditEnqueueError = saveRes.error || saveRes.reason;
+      recordAuditQueueOverflow_(props, saveRes.reason, compact, saveRes.error);
+      console.error("Gagal menyimpan antrean retry AUDIT_LOG (" + saveRes.reason + "): " + saveRes.error);
+      return false;
     }
-    props.setProperty(AIR_AUDIT_RETRY_QUEUE_KEY, JSON.stringify(queue));
+    _lastAuditEnqueueError = "";
     return true;
   } catch (eSaveAuditQ) {
+    var errMsg = String((eSaveAuditQ && eSaveAuditQ.message) || eSaveAuditQ);
+    _lastAuditEnqueueError = "Gagal menyimpan antrean retry AUDIT_LOG: " + errMsg;
+    try {
+      recordAuditQueueOverflow_(PropertiesService.getScriptProperties(), "STORAGE_ERROR", compact, errMsg);
+    } catch (eOvCatch) {}
     console.error("Gagal menyimpan antrean retry AUDIT_LOG: " + eSaveAuditQ);
     return false;
   }
@@ -354,41 +627,51 @@ function enqueueFailedAuditLog_(entry, ts) {
 function flushPendingAuditLogs_(sheet) {
   try {
     var props = PropertiesService.getScriptProperties();
-    var raw = props.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
-    if (!raw) return 0;
-    var queue = [];
-    try {
-      var parsed = JSON.parse(raw);
-      if (parsed && parsed.length) queue = parsed;
-    } catch (eParseFlushQ) {
-      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
-      return 0;
-    }
+    var queue = readPendingAuditLogs_(props);
     if (!queue.length) {
-      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+      var hasStaleIdx = props.getProperty(AIR_AUDIT_RETRY_INDEX_KEY) || props.getProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
+      if (hasStaleIdx) writePendingAuditChunks_(props, []);
       return 0;
     }
+
+    // AUDIT-RETRY-03: deduplikasi berdasarkan requestId yang sudah ada di kolom B AUDIT_LOG
+    var existingReqIds = {};
+    try {
+      var lastRow = sheet.getLastRow();
+      if (lastRow >= 2) {
+        var reqColVals = sheet.getRange(2, 2, lastRow - 1, 1).getValues();
+        for (var r = 0; r < reqColVals.length; r++) {
+          var reqIdVal = String(reqColVals[r][0] || "").replace(/^'/, "").trim();
+          if (reqIdVal) existingReqIds[reqIdVal] = true;
+        }
+      }
+    } catch (eReadReqIds) {
+      // Tetap lanjut dengan kewaspadaan; tidak menggagalkan flush
+    }
+
     var flushed = 0;
     var remaining = [];
     for (var qi = 0; qi < queue.length; qi++) {
       var item = queue[qi];
       if (!item) continue;
+      var itemReqId = String(item.requestId || "").replace(/^'/, "").trim();
+      if (itemReqId && existingReqIds[itemReqId]) {
+        // Sudah tercatat di sheet -> hapus dari antrean tanpa duplikasi
+        continue;
+      }
       if (remaining.length > 0) {
         remaining.push(item);
         continue;
       }
       try {
         appendAuditRow_(sheet, item, item.ts);
+        if (itemReqId) existingReqIds[itemReqId] = true;
         flushed++;
       } catch (eFlushRow) {
         remaining.push(item);
       }
     }
-    if (remaining.length > 0) {
-      props.setProperty(AIR_AUDIT_RETRY_QUEUE_KEY, JSON.stringify(remaining));
-    } else {
-      props.deleteProperty(AIR_AUDIT_RETRY_QUEUE_KEY);
-    }
+    writePendingAuditChunks_(props, remaining);
     return flushed;
   } catch (eFlushAuditQ) {
     console.error("Gagal memproses antrean retry AUDIT_LOG: " + eFlushAuditQ);
@@ -397,6 +680,7 @@ function flushPendingAuditLogs_(sheet) {
 }
 
 function tulisAudit_(entry) {
+  _lastAuditEnqueueError = "";
   var e = entry || {};
   var ts = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
   try {
@@ -3697,6 +3981,14 @@ function rekonsiliasiKas(targetKas, keterangan, petugas, requestedNoTransaksi, k
 
   ensureRiwayatExtendedHeaders_(sheetRiwayat);
   var lastRekRow = -1;
+  var rekPembExistedBefore = false;
+  var existingPembRows = sheetPembayaranRek.getDataRange().getValues();
+  for (var ep = 1; ep < existingPembRows.length; ep++) {
+    if (String(existingPembRows[ep][0]).trim() === noTransaksi) {
+      rekPembExistedBefore = true;
+      break;
+    }
+  }
   try {
     sheetRiwayat.appendRow([
       amanSel_(noTransaksi),
@@ -3719,23 +4011,42 @@ function rekonsiliasiKas(targetKas, keterangan, petugas, requestedNoTransaksi, k
     ensureReconciliationPaymentRow(ss, noTransaksi, rekTanggal, selisih, catatanGabung, false);
     SpreadsheetApp.flush();
   } catch (errRecon) {
-    var reconRbOk = true;
+    var reconRbErrors = [];
     if (lastRekRow > 1) {
       try {
-        sheetRiwayat.deleteRow(lastRekRow);
+        var addedRekId = String(sheetRiwayat.getRange(lastRekRow, 1).getValue() || "").trim();
+        if (addedRekId === noTransaksi) {
+          sheetRiwayat.deleteRow(lastRekRow);
+        }
       } catch (eRbRek) {
-        reconRbOk = false;
+        reconRbErrors.push("RIWAYAT PEMBAYARAN: " + eRbRek);
+      }
+    }
+    if (!rekPembExistedBefore) {
+      try {
+        var pembLastAfter = sheetPembayaranRek.getLastRow();
+        if (pembLastAfter >= 2) {
+          var pembIdsAfter = sheetPembayaranRek.getRange(2, 1, pembLastAfter - 1, 1).getValues();
+          for (var rpDel = pembIdsAfter.length - 1; rpDel >= 0; rpDel--) {
+            if (String(pembIdsAfter[rpDel][0] || "").trim() === noTransaksi) {
+              sheetPembayaranRek.deleteRow(rpDel + 2);
+            }
+          }
+        }
+      } catch (eRbPemb) {
+        reconRbErrors.push("PEMBAYARAN: " + eRbPemb);
       }
     }
     try { SpreadsheetApp.flush(); } catch (eFlushRbRek) {}
+    var reconRbOk = reconRbErrors.length === 0;
     return {
       success: false,
       status: "error",
       code: "RECON_FAILED",
       rollbackSucceeded: reconRbOk,
       message: reconRbOk
-        ? "Rekonsiliasi kas gagal disimpan (" + errRecon + "). Baris RIWAYAT PEMBAYARAN telah dipulihkan."
-        : "Rekonsiliasi kas gagal (" + errRecon + ") dan pemulihan baris RIWAYAT PEMBAYARAN gagal. Segera periksa dengan deteksiDivergensiPembayaran()."
+        ? "Rekonsiliasi kas gagal disimpan (" + errRecon + "). Perubahan pada RIWAYAT PEMBAYARAN dan PEMBAYARAN telah dipulihkan."
+        : "Rekonsiliasi kas gagal (" + errRecon + ") dan pemulihan sebagian gagal (" + reconRbErrors.join("; ") + "). Segera periksa dengan deteksiDivergensiPembayaran()."
     };
   }
   
@@ -4709,10 +5020,19 @@ function buatBackupHarianOtomatis() {
     if (typeof bersihkanBackupDriveLama_ === "function") {
       try { bersihkanBackupDriveLama_(); } catch (errHarianCleanup) {}
     }
+    var photoCleanupSummary = null;
+    if (typeof processFailedPhotoCleanupQueue_ === "function") {
+      try {
+        photoCleanupSummary = processFailedPhotoCleanupQueue_(20);
+      } catch (errPhotoRetry) {
+        console.error("Worker retry foto gagal hapus error: " + errPhotoRetry);
+      }
+    }
     return {
       success: true,
       backupId: backupFile.getId(),
-      backupName: backupName
+      backupName: backupName,
+      photoCleanup: photoCleanupSummary
     };
   } finally {
     if (hasLock) {

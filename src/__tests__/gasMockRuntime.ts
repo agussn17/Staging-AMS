@@ -399,6 +399,18 @@ export class MockSheet {
     return this;
   }
 
+  insertRowBefore(row: number): this {
+    const idx = Math.max(0, Math.floor(row) - 1);
+    while (this.values.length < idx) this.values.push([]);
+    while (this.formulas.length < idx) this.formulas.push([]);
+    while (this.formats.length < idx) this.formats.push([]);
+    this.values.splice(idx, 0, []);
+    this.formulas.splice(idx, 0, []);
+    this.formats.splice(idx, 0, []);
+    this.maxRows = this.getMaxRows() + 1;
+    return this;
+  }
+
   deleteRow(row: number): this {
     const idx = Math.floor(row) - 1;
     if (idx < 0) return this;
@@ -518,9 +530,30 @@ export class MockSheet {
         }
         return rangeObj;
       },
+      setNumberFormats: (fmtsArr: string[][]) => {
+        for (let r = 0; r < nr; r++) {
+          for (let c = 0; c < nc; c++) {
+            sheet.ensureCell(r1 + r, c1 + c);
+            sheet.formats[r1 + r - 1][c1 + c - 1] = (fmtsArr[r] && fmtsArr[r][c]) || '';
+          }
+        }
+        return rangeObj;
+      },
       getNumberFormat: () => {
         sheet.ensureCell(r1, c1);
         return sheet.formats[r1 - 1]?.[c1 - 1] || '';
+      },
+      getNumberFormats: () => {
+        const out: string[][] = [];
+        for (let r = 0; r < nr; r++) {
+          const rowOut: string[] = [];
+          for (let c = 0; c < nc; c++) {
+            sheet.ensureCell(r1 + r, c1 + c);
+            rowOut.push(sheet.formats[r1 + r - 1]?.[c1 + c - 1] || '');
+          }
+          out.push(rowOut);
+        }
+        return out;
       },
       clearContent: () => {
         for (let r = 0; r < nr; r++) {

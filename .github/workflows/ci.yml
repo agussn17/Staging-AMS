@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Security audit (high, blocking)
+        run: bun audit --audit-level=high
+
+      - name: Security audit (moderate, warning)
+        run: |
+          if ! bun audit --audit-level=moderate; then
+            echo "::warning::Ditemukan advisory dependensi tingkat moderate. Tinjau log audit di atas."
+          fi
+
+      - name: Check Google Apps Script syntax
+        run: |
+          node -e "
+            const fs = require('fs');
+            const vm = require('vm');
+            const files = fs.readdirSync('.').filter(f => f.endsWith('.gs'));
+            if (files.length === 0) throw new Error('No .gs files found');
+            for (const f of files) {
+              new vm.Script(fs.readFileSync(f, 'utf8'), { filename: f });
+              console.log('OK:', f);
+            }
+          "
+
+      - name: Type-check TypeScript
+        run: bun run lint
+
+      - name: Run unit tests
+        run: bun run test
+
+      - name: Build production bundle
+        run: bun run build
+
+      - name: Verify production bundle excludes sourcemaps and private assets
+        run: |
+          if [ -d "dist/assets/aistudio" ]; then
+            echo "ERROR: dist/assets/aistudio must not be published"
+            exit 1
+          fi
+          if find dist -name "*.map" -o -name ".env*" | grep -q .; then
+            echo "ERROR: sourcemap or .env file found in dist/"
+            exit 1
+          fi
+          if grep -rn "sourceMappingURL=" dist/; then
+            echo "ERROR: sourceMappingURL reference found in dist/"
+            exit 1
+          fi
+          echo "OK: dist/ bundle is clean"

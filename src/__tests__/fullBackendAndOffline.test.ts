@@ -1754,6 +1754,37 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(shPel.getLastRow()).toBe(custCountBefore); // 0 baris yatim!
     expect(shInput.getLastRow()).toBe(inpCountBefore);
 
+    // F-04b: Jalur retry-repair saat master sudah ada tetapi INPUT METER hilang:
+    // jika ensureLaporanRowCapacity_ gagal, baris repair INPUT METER wajib di-rollback bersih,
+    // lalu retry berikutnya berhasil memulihkan pasangan baris.
+    shPel.appendRow(['F004R', 'Retry Repair', 5, 0, 'LUNAS']);
+    const inpBeforeRepairFail = shInput.getLastRow();
+    const origEnsureCap = env.ctx.ensureLaporanRowCapacity_;
+    env.ctx.ensureLaporanRowCapacity_ = () => {
+      throw new Error('Simulasi gagal expand kapasitas LAPORAN saat retry');
+    };
+    const repairFail = env.invokePost('addCustomer', {
+      id: 'F004R',
+      nama: 'Retry Repair',
+      meterAwal: 5,
+      tunggakan: 0
+    }, adminToken);
+    env.ctx.ensureLaporanRowCapacity_ = origEnsureCap;
+    expect(repairFail.success).toBe(false);
+    expect(repairFail.code).toBe('ADD_CUSTOMER_REPAIR_FAILED');
+    expect(repairFail.rollbackSucceeded).toBe(true);
+    expect(shInput.getLastRow()).toBe(inpBeforeRepairFail); // tidak ada baris repair setengah jadi
+
+    const repairRetryOk = env.invokePost('addCustomer', {
+      id: 'F004R',
+      nama: 'Retry Repair',
+      meterAwal: 5,
+      tunggakan: 0
+    }, adminToken);
+    expect(repairRetryOk.success).toBe(true);
+    expect(repairRetryOk.alreadyProcessed).toBe(true);
+    expect(shInput.getLastRow()).toBe(inpBeforeRepairFail + 1);
+
     // ------------------------------------------------------------------
     // F-05: Transaksi pelanggan yang sudah dihapus -> non-Admin ditolak,
     // Admin diizinkan dengan missingCustomerWarning & _audit.meta.customerMissing
@@ -1782,10 +1813,19 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(adminCancelOrphan._audit.meta.customerMissing).toBe(true);
 
     // ------------------------------------------------------------------
-    // F-06: submitRevisionRequest REVISI_METER menolak perubahan fotoUrl/fotoMeter secara eksplisit
+    // F-06: submitRevisionRequest REVISI_METER menolak perubahan fotoUrl/fotoMeter secara independen
     // ------------------------------------------------------------------
     expect(env.invokePost('addCustomer', { id: 'F006', nama: 'Warga Foto Rev', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
-    expect(env.invokePost('saveMeter', { id: 'F006', meterKini: 20, periode: activePeriode, actionId: 'MTR-F006-1' }, petugasToken).success).toBe(true);
+    const saveF006 = env.invokePost('saveMeter', {
+      id: 'F006',
+      meterKini: 20,
+      periode: activePeriode,
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'MTR-F006-1'
+    }, petugasToken);
+    expect(saveF006.success).toBe(true);
+    const f006FotoUrl = saveF006.fotoUrl;
+    expect(f006FotoUrl).toBeTruthy();
 
     const photoRevDataUrl = env.invokePost('submitRevisionRequest', {
       tipe: 'REVISI_METER',
@@ -1806,6 +1846,84 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     }, petugasToken);
     expect(photoRevUrl.success).toBe(false);
     expect(photoRevUrl.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Kombinasi dua properti: fotoUrl sama dengan foto lama, tetapi fotoMeter berisi gambar baru -> wajib DITOLAK
+    const dualComboNewFotoMeter = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoUrl: f006FotoUrl, fotoMeter: VALID_PNG_DATA_URL },
+      alasan: 'Uji bypass fotoUrl lama dengan fotoMeter baru'
+    }, petugasToken);
+    expect(dualComboNewFotoMeter.success).toBe(false);
+    expect(dualComboNewFotoMeter.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Kombinasi dua properti: fotoUrl sama, tetapi fotoMeter kosong (upaya hapus foto) -> wajib DITOLAK
+    const dualComboClearFotoMeter = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoUrl: f006FotoUrl, fotoMeter: '' },
+      alasan: 'Uji bypass hapus foto lewat fotoMeter kosong'
+    }, petugasToken);
+    expect(dualComboClearFotoMeter.success).toBe(false);
+    expect(dualComboClearFotoMeter.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Kombinasi sebaliknya: fotoMeter sama, tetapi fotoUrl berbeda -> wajib DITOLAK
+    const dualComboNewFotoUrl = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoMeter: f006FotoUrl, fotoUrl: 'https://drive.google.com/file/d/FAKE999/view' },
+      alasan: 'Uji bypass fotoMeter lama dengan fotoUrl baru'
+    }, petugasToken);
+    expect(dualComboNewFotoUrl.success).toBe(false);
+    expect(dualComboNewFotoUrl.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Nilai non-string (array berisi URL lama) -> wajib DITOLAK
+    const arrayFotoTrick = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoUrl: [f006FotoUrl] },
+      alasan: 'Uji bypass koersi array pada fotoUrl'
+    }, petugasToken);
+    expect(arrayFotoTrick.success).toBe(false);
+    expect(arrayFotoTrick.code).toBe('PHOTO_REVISION_UNSUPPORTED');
+
+    // Tanpa perubahan meter dan tanpa mengirim properti foto -> tetap ditolak sebagai data identik
+    const noOpWithPhoto = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 20 },
+      alasan: 'Uji ajuan identik pada pelanggan berfoto'
+    }, petugasToken);
+    expect(noOpWithPhoto.success).toBe(false);
+    expect(String(noOpWithPhoto.message)).toContain('identik');
+
+    // Kedua properti sama dengan foto lama dan meter berubah -> DIIZINKAN
+    const validDualSameFoto = env.invokePost('submitRevisionRequest', {
+      tipe: 'REVISI_METER',
+      targetId: 'F006',
+      periode: activePeriode,
+      dataBaru: { meterLalu: 10, meterKini: 22, fotoUrl: f006FotoUrl, fotoMeter: f006FotoUrl },
+      alasan: 'Koreksi meter valid dengan referensi foto lama utuh'
+    }, petugasToken);
+    expect(validDualSameFoto.success).toBe(true);
+
+    // F-03 atribusi petugas pada resetMeter langsung oleh Admin
+    const directResetRes = env.invokePost('resetMeter', {
+      id: 'F006',
+      actionId: 'RST-DIR-ADMIN-01',
+      periode: activePeriode,
+      expectedMeterKini: 20,
+      alasan: 'Reset langsung oleh Admin untuk uji atribusi'
+    }, adminToken);
+    expect(directResetRes.success).toBe(true);
+    const rstDirectRow = shRiw.getDataRange().getValues().find((r: any[]) => String(r[0]) === 'RST-MTR-RST-DIR-ADMIN-01');
+    expect(rstDirectRow).toBeDefined();
+    expect(String(rstDirectRow[7])).toBe('Admin Utama');
 
     // Verifikasi akhir: deteksiDivergensiPembayaran bersih pada baris valid & tanpa error rumus baru
     expect(env.findFormulaErrors()).toEqual([]);

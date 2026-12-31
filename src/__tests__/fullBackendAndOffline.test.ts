@@ -3841,6 +3841,240 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(chgpwErr.retryable).toBe(true);
     expect(chgpwErr.code).toBe('RATE_LIMIT_UNAVAILABLE');
   });
+
+  it('29. Follow-up Audit 2b0e8f0 (A: session.authVersion ketat, B: batas safe-integer bumpUserAuthVersion_, C1: cache "" & skema ketat, C2: fail-closed tulis rate-limit global)', () => {
+    const env = createBootstrappedEnv();
+    const props = env.ctx.PropertiesService.getScriptProperties();
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+    const origGetCache = env.ctx.CacheService.getScriptCache;
+    const origGetLock = env.ctx.LockService.getScriptLock;
+    const petVerKey = env.ctx.getUserAuthVersionKey_('petugas1');
+    const cacheObj = origGetCache();
+
+    // ------------------------------------------------------------------
+    // A: requireAuth() menolak session.authVersion eksplisit yang korup meski currentAuthVersion === 0
+    //    dan tetap menerima sesi legacy tanpa authVersion (undefined/null)
+    // ------------------------------------------------------------------
+    props.deleteProperty(petVerKey);
+    expect(env.ctx.getUserAuthVersion_('petugas1')).toBe(0);
+
+    const mutateSessionAuthVersion = (token: string, mode: 'omit' | 'set', value?: any) => {
+      const storageKey = env.ctx.getSessionStorageKey_(token);
+      const rawProp = props.getProperty(storageKey);
+      expect(rawProp).toBeTruthy();
+      const parsed = JSON.parse(String(rawProp));
+      if (mode === 'omit') {
+        delete parsed.authVersion;
+      } else {
+        parsed.authVersion = value;
+      }
+      const nextRaw = JSON.stringify(parsed);
+      props.setProperty(storageKey, nextRaw);
+      cacheObj.put(storageKey, nextRaw, 300);
+      return storageKey;
+    };
+
+    // Legacy undefined & null + eksplisit valid (0 dan "0") -> diterima
+    const { token: tokOmit } = env.loginAs('petugas1', 'PetugasPass#123');
+    mutateSessionAuthVersion(tokOmit, 'omit');
+    expect(env.ctx.requireAuth(tokOmit, '', true).ok).toBe(true);
+
+    const { token: tokNull } = env.loginAs('petugas1', 'PetugasPass#123');
+    mutateSessionAuthVersion(tokNull, 'set', null);
+    expect(env.ctx.requireAuth(tokNull, '', true).ok).toBe(true);
+
+    const { token: tokZeroNum } = env.loginAs('petugas1', 'PetugasPass#123');
+    mutateSessionAuthVersion(tokZeroNum, 'set', 0);
+    expect(env.ctx.requireAuth(tokZeroNum, '', true).ok).toBe(true);
+
+    const { token: tokZeroStr } = env.loginAs('petugas1', 'PetugasPass#123');
+    mutateSessionAuthVersion(tokZeroStr, 'set', '0');
+    expect(env.ctx.requireAuth(tokZeroStr, '', true).ok).toBe(true);
+
+    // Nilai eksplisit korup -> ditolak SESSION_AUTH_VERSION_INVALID + authRequired: true + token dicabut
+    const badSessionVersions: any[] = [
+      '',
+      '   ',
+      ' 0 ',
+      'rusak',
+      -1,
+      1.5,
+      9007199254740992,
+      '9007199254740992',
+      true,
+      {}
+    ];
+    for (const badVer of badSessionVersions) {
+      const { token: badTok } = env.loginAs('petugas1', 'PetugasPass#123');
+      const storageKey = mutateSessionAuthVersion(badTok, 'set', badVer);
+      const authRes = env.ctx.requireAuth(badTok, '', false);
+      expect(authRes.ok).toBe(false);
+      expect(authRes.response.authRequired).toBe(true);
+      expect(authRes.response.code).toBe('SESSION_AUTH_VERSION_INVALID');
+      expect(props.getProperty(storageKey)).toBeNull();
+    }
+
+    // ------------------------------------------------------------------
+    // B: bumpUserAuthVersion_() menolak overflow melewati Number.MAX_SAFE_INTEGER tanpa setProperty
+    // ------------------------------------------------------------------
+    props.setProperty(petVerKey, '9007199254740991');
+    let verSetCount = 0;
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetProps();
+      return {
+        ...base,
+        setProperty: (k: string, v: string) => {
+          if (k === petVerKey) verSetCount++;
+          return base.setProperty(k, v);
+        }
+      };
+    };
+    const bumpOverflowRes = env.ctx.bumpUserAuthVersion_('petugas1');
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    expect(bumpOverflowRes).toBe(-1);
+    expect(verSetCount).toBe(0);
+    expect(props.getProperty(petVerKey)).toBe('9007199254740991');
+    expect(env.ctx.getUserAuthVersion_('petugas1')).toBe(9007199254740991);
+    props.deleteProperty(petVerKey);
+
+    // ------------------------------------------------------------------
+    // C1: String kosong "" dan JSON skema tidak valid ditolak fail-closed pada cache per-user & global
+    // ------------------------------------------------------------------
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (key === 'AIR_LOGIN_GLOBAL_RATE' || String(key).indexOf('AIR_LOGIN_FAIL_') === 0) {
+            return '';
+          }
+          return base.get(key);
+        }
+      };
+    };
+    expect(env.ctx.cekRateLimitGlobalLogin_().transient).toBe(true);
+    expect(env.ctx.getLoginFailState_(env.ctx.CacheService.getScriptCache(), 'AIR_LOGIN_FAIL_EMPTY').error).toBe(true);
+    const emptyCacheLogin = env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' });
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(emptyCacheLogin.success).toBe(false);
+    expect(emptyCacheLogin.retryable).toBe(true);
+    expect(emptyCacheLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    const badPerUserPayloads = [
+      '{}',
+      '[]',
+      '{"count":"5","tier":0,"lockedUntil":0}',
+      '{"count":-1,"tier":0,"lockedUntil":0}',
+      '{"count":0,"tier":-1,"lockedUntil":0}',
+      '{"count":0,"tier":99,"lockedUntil":0}',
+      '{"count":0,"tier":0,"lockedUntil":1.5}',
+      '{"count":0,"tier":0}'
+    ];
+    for (const badPayload of badPerUserPayloads) {
+      cacheObj.put('AIR_LOGIN_FAIL_SCHEMA_BAD', badPayload, 60);
+      expect(env.ctx.getLoginFailState_(cacheObj, 'AIR_LOGIN_FAIL_SCHEMA_BAD').error).toBe(true);
+      const recRes = env.ctx.recordReauthFailure_(cacheObj, 'AIR_LOGIN_FAIL_SCHEMA_BAD');
+      expect(recRes.transient).toBe(true);
+      expect(cacheObj.get('AIR_LOGIN_FAIL_SCHEMA_BAD')).toBe(badPayload);
+    }
+    cacheObj.remove('AIR_LOGIN_FAIL_SCHEMA_BAD');
+
+    const futureReset = Date.now() + 60000;
+    const badGlobalPayloads = [
+      '{}',
+      '[]',
+      JSON.stringify({ count: '1', resetAt: futureReset }),
+      JSON.stringify({ count: 1 }),
+      JSON.stringify({ count: -1, resetAt: futureReset }),
+      JSON.stringify({ count: 1, resetAt: 0 }),
+      JSON.stringify({ count: 1.5, resetAt: futureReset }),
+      JSON.stringify({ count: 9007199254740992, resetAt: futureReset })
+    ];
+    for (const badPayload of badGlobalPayloads) {
+      cacheObj.put('AIR_LOGIN_GLOBAL_RATE', badPayload, 60);
+      const gRes = env.ctx.cekRateLimitGlobalLogin_();
+      expect(gRes.limited).toBe(true);
+      expect(gRes.transient).toBe(true);
+      const gLogin = env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' });
+      expect(gLogin.success).toBe(false);
+      expect(gLogin.retryable).toBe(true);
+      expect(gLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+    }
+    cacheObj.remove('AIR_LOGIN_GLOBAL_RATE');
+
+    // ------------------------------------------------------------------
+    // C2: catatGagalRateLimitGlobalLogin_() & recordLoginFailure_() fail-closed
+    // ------------------------------------------------------------------
+    // Lock busy (tryLock -> false) saat login gagal
+    env.ctx.LockService.getScriptLock = () => ({
+      tryLock: () => false,
+      waitLock: () => { throw new Error('busy'); },
+      releaseLock: () => {},
+      hasLock: () => false
+    });
+    const lockFailLogin = env.invokePost('login', { username: 'petugas1', password: 'SalahPassword#1' });
+    env.ctx.LockService.getScriptLock = origGetLock;
+    expect(lockFailLogin.success).toBe(false);
+    expect(lockFailLogin.retryable).toBe(true);
+    expect(lockFailLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // Lock throws saat login gagal
+    env.ctx.LockService.getScriptLock = () => ({
+      tryLock: () => { throw new Error('Lock service error'); },
+      waitLock: () => { throw new Error('Lock service error'); },
+      releaseLock: () => {},
+      hasLock: () => false
+    });
+    const lockThrowLogin = env.invokePost('login', { username: 'petugas1', password: 'SalahPassword#2' });
+    env.ctx.LockService.getScriptLock = origGetLock;
+    expect(lockThrowLogin.success).toBe(false);
+    expect(lockThrowLogin.retryable).toBe(true);
+    expect(lockThrowLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // cache.put global gagal saat login gagal
+    cacheObj.remove('AIR_LOGIN_GLOBAL_RATE');
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        put: (key: string, val: string, ttl?: number) => {
+          if (key === 'AIR_LOGIN_GLOBAL_RATE') {
+            throw new Error('Simulasi cache.put global gagal');
+          }
+          return base.put(key, val, ttl);
+        }
+      };
+    };
+    const putFailLogin = env.invokePost('login', { username: 'petugas1', password: 'SalahPassword#3' });
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(putFailLogin.success).toBe(false);
+    expect(putFailLogin.retryable).toBe(true);
+    expect(putFailLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // State global korup saat penulisan -> { ok: false, transient: true } dan tidak menimpa cache
+    cacheObj.put('AIR_LOGIN_GLOBAL_RATE', '{"count":"rusak"}', 60);
+    const corruptWriteRes = env.ctx.catatGagalRateLimitGlobalLogin_();
+    expect(corruptWriteRes.ok).toBe(false);
+    expect(corruptWriteRes.transient).toBe(true);
+    expect(cacheObj.get('AIR_LOGIN_GLOBAL_RATE')).toBe('{"count":"rusak"}');
+
+    // Counter global di batas MAX_SAFE_INTEGER -> tidak menimpa dengan 9007199254740992
+    const satPayload = JSON.stringify({ count: 9007199254740991, resetAt: Date.now() + 60000 });
+    cacheObj.put('AIR_LOGIN_GLOBAL_RATE', satPayload, 60);
+    const satWriteRes = env.ctx.catatGagalRateLimitGlobalLogin_();
+    expect(satWriteRes.ok).toBe(false);
+    expect(satWriteRes.transient).toBe(true);
+    expect(cacheObj.get('AIR_LOGIN_GLOBAL_RATE')).toBe(satPayload);
+
+    // State global sehat -> { ok: true, transient: false } dan menulis count: 1
+    cacheObj.remove('AIR_LOGIN_GLOBAL_RATE');
+    const okWriteRes = env.ctx.catatGagalRateLimitGlobalLogin_();
+    expect(okWriteRes.ok).toBe(true);
+    expect(okWriteRes.transient).toBe(false);
+    const storedGlobal = JSON.parse(String(cacheObj.get('AIR_LOGIN_GLOBAL_RATE') || '{}'));
+    expect(storedGlobal.count).toBe(1);
+    expect(storedGlobal.resetAt).toBeGreaterThan(Date.now());
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

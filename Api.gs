@@ -1327,23 +1327,92 @@ function formatLockoutWait_(waitSeconds) {
   return mins + " menit";
 }
 
+function isStrictSafeNonNegInt_(val) {
+  return typeof val === "number" &&
+    isFinite(val) &&
+    val >= 0 &&
+    Math.floor(val) === val &&
+    val <= 9007199254740991;
+}
+
+function isPlainObjectGas_(val) {
+  return Boolean(val) && typeof val === "object" && !Array.isArray(val);
+}
+
+function parseLoginFailStateJson_(raw) {
+  // Hanya null/undefined yang dianggap cache miss di Apps Script Cache.get().
+  if (raw === null || raw === undefined) {
+    return { missing: true, error: false, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  if (raw === "" || typeof raw !== "string") {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  var parsed = JSON.parse(raw);
+  if (!isPlainObjectGas_(parsed)) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  var maxTier = LOGIN_LOCKOUT_STEPS_SECONDS.length - 1;
+  if (
+    !Object.prototype.hasOwnProperty.call(parsed, "count") ||
+    !Object.prototype.hasOwnProperty.call(parsed, "tier") ||
+    !Object.prototype.hasOwnProperty.call(parsed, "lockedUntil") ||
+    !isStrictSafeNonNegInt_(parsed.count) ||
+    !isStrictSafeNonNegInt_(parsed.tier) ||
+    parsed.tier > maxTier ||
+    !isStrictSafeNonNegInt_(parsed.lockedUntil)
+  ) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  return {
+    missing: false,
+    error: false,
+    count: parsed.count,
+    tier: parsed.tier,
+    lockedUntil: parsed.lockedUntil
+  };
+}
+
+function parseGlobalLoginRateState_(raw) {
+  if (raw === null || raw === undefined) {
+    return { missing: true, error: false, state: null };
+  }
+  if (raw === "" || typeof raw !== "string") {
+    return { missing: false, error: true, state: null };
+  }
+  var state = JSON.parse(raw);
+  if (!isPlainObjectGas_(state)) {
+    return { missing: false, error: true, state: null };
+  }
+  if (
+    !Object.prototype.hasOwnProperty.call(state, "count") ||
+    !Object.prototype.hasOwnProperty.call(state, "resetAt") ||
+    !isStrictSafeNonNegInt_(state.count) ||
+    !isStrictSafeNonNegInt_(state.resetAt) ||
+    state.resetAt <= 0
+  ) {
+    return { missing: false, error: true, state: null };
+  }
+  return {
+    missing: false,
+    error: false,
+    state: { count: state.count, resetAt: state.resetAt }
+  };
+}
+
 function getLoginFailState_(cache, failKey) {
   try {
     var raw = cache.get(failKey);
-    if (raw === null || raw === undefined || raw === "") {
-      return { count: 0, tier: 0, lockedUntil: 0, error: false };
+    var parsed = parseLoginFailStateJson_(raw);
+    if (parsed.error) {
+      console.error("Format state rate-limit login tidak valid.");
+      return { count: 0, tier: 0, lockedUntil: 0, error: true };
     }
-    var parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object") {
-      return {
-        count: typeof parsed.count === "number" ? parsed.count : 0,
-        tier: typeof parsed.tier === "number" ? parsed.tier : 0,
-        lockedUntil: typeof parsed.lockedUntil === "number" ? parsed.lockedUntil : 0,
-        error: false
-      };
-    }
-    console.error("Format state rate-limit login tidak valid.");
-    return { count: 0, tier: 0, lockedUntil: 0, error: true };
+    return {
+      count: parsed.count,
+      tier: parsed.tier,
+      lockedUntil: parsed.lockedUntil,
+      error: false
+    };
   } catch (e) {
     console.error("Gagal membaca state rate-limit login dari CacheService: " + e);
     return { count: 0, tier: 0, lockedUntil: 0, error: true };
@@ -1359,19 +1428,19 @@ function cekRateLimitGlobalLogin_() {
     var cache = CacheService.getScriptCache();
     var nowMs = Date.now();
     var raw = cache.get(GLOBAL_LOGIN_RATE_KEY);
-    if (raw === null || raw === undefined || raw === "") {
-      return { limited: false, waitSeconds: 0, transient: false };
-    }
-    var state = JSON.parse(raw);
-    if (!state || typeof state !== "object") {
+    var parsed = parseGlobalLoginRateState_(raw);
+    if (parsed.error) {
       console.error("Format state rate-limit login global tidak valid.");
       return { limited: true, transient: true, waitSeconds: 10 };
     }
-    if (!state.resetAt || state.resetAt <= nowMs) {
+    if (parsed.missing) {
       return { limited: false, waitSeconds: 0, transient: false };
     }
-    var currentCount = Number(state.count) || 0;
-    if (currentCount >= GLOBAL_LOGIN_MAX_PER_WINDOW) {
+    var state = parsed.state;
+    if (state.resetAt <= nowMs) {
+      return { limited: false, waitSeconds: 0, transient: false };
+    }
+    if (state.count >= GLOBAL_LOGIN_MAX_PER_WINDOW) {
       var waitSeconds = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
       return { limited: true, waitSeconds: waitSeconds, transient: false };
     }
@@ -1390,34 +1459,41 @@ function catatGagalRateLimitGlobalLogin_() {
       lock = LockService.getScriptLock();
       hasLock = lock.tryLock(1500);
       if (!hasLock) {
-        return;
+        console.error("Gagal memperoleh lock rate-limit login global.");
+        return { ok: false, transient: true };
       }
     }
   } catch (eLock) {
-    return;
+    console.error("Error saat memperoleh lock rate-limit login global: " + eLock);
+    return { ok: false, transient: true };
   }
   try {
     var cache = CacheService.getScriptCache();
     var nowMs = Date.now();
     var raw = cache.get(GLOBAL_LOGIN_RATE_KEY);
-    var state = null;
-    if (raw) {
-      try {
-        state = JSON.parse(raw);
-      } catch (eParse) {
-        state = null;
-      }
+    var parsed = parseGlobalLoginRateState_(raw);
+    if (parsed.error) {
+      console.error("Format state rate-limit login global korup saat penulisan; tidak ditimpa.");
+      return { ok: false, transient: true };
     }
-    if (!state || !state.resetAt || state.resetAt <= nowMs) {
-      state = { count: 1, resetAt: nowMs + GLOBAL_LOGIN_WINDOW_SECONDS * 1000 };
-      cache.put(GLOBAL_LOGIN_RATE_KEY, JSON.stringify(state), GLOBAL_LOGIN_WINDOW_SECONDS + 5);
-      return;
+    if (parsed.missing || parsed.state.resetAt <= nowMs) {
+      var freshState = { count: 1, resetAt: nowMs + GLOBAL_LOGIN_WINDOW_SECONDS * 1000 };
+      cache.put(GLOBAL_LOGIN_RATE_KEY, JSON.stringify(freshState), GLOBAL_LOGIN_WINDOW_SECONDS + 5);
+      return { ok: true, transient: false };
     }
-    var nextCount = (Number(state.count) || 0) + 1;
-    var waitSeconds = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-    state.count = nextCount;
-    cache.put(GLOBAL_LOGIN_RATE_KEY, JSON.stringify(state), waitSeconds + 5);
-  } catch (e) {} finally {
+    if (parsed.state.count >= 9007199254740991) {
+      console.error("Counter rate-limit login global mencapai batas safe integer.");
+      return { ok: false, transient: true };
+    }
+    var nextCount = parsed.state.count + 1;
+    var waitSeconds = Math.max(1, Math.ceil((parsed.state.resetAt - nowMs) / 1000));
+    var nextState = { count: nextCount, resetAt: parsed.state.resetAt };
+    cache.put(GLOBAL_LOGIN_RATE_KEY, JSON.stringify(nextState), waitSeconds + 5);
+    return { ok: true, transient: false };
+  } catch (e) {
+    console.error("Gagal mencatat rate-limit login global ke CacheService: " + e);
+    return { ok: false, transient: true };
+  } finally {
     if (hasLock && lock) {
       try { lock.releaseLock(); } catch (eRel) {}
     }
@@ -1481,8 +1557,18 @@ function recordReauthFailure_(cache, failKey) {
 }
 
 function recordLoginFailure_(cache, failKey) {
-  catatGagalRateLimitGlobalLogin_();
-  return recordReauthFailure_(cache, failKey);
+  var globalWriteRes = catatGagalRateLimitGlobalLogin_();
+  var userWriteRes = recordReauthFailure_(cache, failKey);
+  if (!globalWriteRes || !globalWriteRes.ok) {
+    return {
+      limited: true,
+      transient: true,
+      waitSeconds: 10,
+      count: userWriteRes && typeof userWriteRes.count === "number" ? userWriteRes.count : 0,
+      tier: userWriteRes && typeof userWriteRes.tier === "number" ? userWriteRes.tier : 0
+    };
+  }
+  return userWriteRes;
 }
 
 function buildLoginFailedResponse_(failResult) {
@@ -1705,7 +1791,12 @@ function bumpUserAuthVersion_(username) {
   try {
     var props = PropertiesService.getScriptProperties();
     var verKey = getUserAuthVersionKey_(clean);
-    var nextVer = getUserAuthVersion_(clean) + 1;
+    var currentVer = getUserAuthVersion_(clean);
+    if (currentVer >= 9007199254740991) {
+      console.error("authVersion pengguna mencapai batas safe integer; bump dibatalkan.");
+      return -1;
+    }
+    var nextVer = currentVer + 1;
     props.setProperty(verKey, String(nextVer));
     return nextVer;
   } catch (eVerBump) {
@@ -2122,9 +2213,41 @@ function requireAuth(token, requiredRole, skipActivityWrite, preloadedLookup) {
       }
     };
   }
-  var sessionAuthVersion = (session.authVersion !== undefined && session.authVersion !== null)
-    ? (Number(session.authVersion) || 0)
-    : 0;
+  var sessionAuthVersion = 0;
+  if (session.authVersion !== undefined && session.authVersion !== null) {
+    var isValidSessionAuthVersion = false;
+    var parsedSessionAuthVersion = NaN;
+    if (typeof session.authVersion === "number") {
+      if (isStrictSafeNonNegInt_(session.authVersion)) {
+        parsedSessionAuthVersion = session.authVersion;
+        isValidSessionAuthVersion = true;
+      }
+    } else if (typeof session.authVersion === "string") {
+      if (/^\d+$/.test(session.authVersion)) {
+        var svNum = Number(session.authVersion);
+        if (isStrictSafeNonNegInt_(svNum)) {
+          parsedSessionAuthVersion = svNum;
+          isValidSessionAuthVersion = true;
+        }
+      }
+    }
+    if (!isValidSessionAuthVersion) {
+      if (skipActivityWrite !== true) {
+        revokeSessionToken(token);
+      }
+      return {
+        ok: false,
+        response: {
+          status: "error",
+          success: false,
+          authRequired: true,
+          code: "SESSION_AUTH_VERSION_INVALID",
+          message: "Sesi tidak valid. Silakan login kembali."
+        }
+      };
+    }
+    sessionAuthVersion = parsedSessionAuthVersion;
+  }
   var currentStrictRole = parseStrictRoleGas_(authState.role);
   var sessionStrictRole = parseStrictRoleGas_(session.role);
   if (

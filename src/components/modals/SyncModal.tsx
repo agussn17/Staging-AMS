@@ -18,7 +18,7 @@ import {
 import { ArchivedPeriodReport, GoogleSyncConfig, Customer, MeterRecord, PaymentTransaction, SystemSettings, UserRole } from '../../types';
 import { copyTextToClipboard, formatPeriode, formatTanggal, formatRupiah, isValidGasWebAppUrl } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
-import { flushOfflineActions, hasAnyPendingOfflineActions } from '../../utils/offlineSync';
+import { canApplySnapshotResponse, flushOfflineActions, hasAnyPendingOfflineActions, isSnapshotUnstableResponse } from '../../utils/offlineSync';
 import { useModalDialog } from '../../hooks/useModalDialog';
 
 function readJsonWithAbort<T = any>(res: Response, signal: AbortSignal): Promise<T> {
@@ -297,7 +297,11 @@ export const SyncModal: React.FC<SyncModalProps> = ({
         throw new Error(data.message || 'Sesi login telah berakhir. Silakan login kembali.');
       }
 
-      if (data && data.status === 'success') {
+      if (isSnapshotUnstableResponse(data)) {
+        throw new Error('Data server sedang berubah dan belum dapat dibaca secara konsisten. Silakan coba tarik ulang sesaat lagi.');
+      }
+
+      if (canApplySnapshotResponse(data)) {
         onApiVersionDetected?.(data.apiVersion);
         if (typeof data.dataVersion === 'number' && Number.isFinite(data.dataVersion)) {
           setPulledDataVersion(data.dataVersion);

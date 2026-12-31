@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createGasMockRuntime, GasMockEnv } from './gasMockRuntime';
 import {
+  canApplySnapshotResponse,
   clearOfflineQueue,
   flushOfflineActions,
+  isSnapshotUnstableResponse,
   loadDeadLetters,
   loadOfflineQueue,
   MAX_RETRYABLE_BEFORE_ROTATE,
@@ -3119,7 +3121,14 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(payF2.success).toBe(true);
     expect(midSeqState.inProgress).toBe(true);
     expect(midSeqState.seq % 2).toBe(1);
-    expect(midReadRes.snapshotUnstable).toBe(true);
+    expect(midReadRes.success).toBe(false);
+    expect(midReadRes.status).toBe('error');
+    expect(midReadRes.retryable).toBe(true);
+    expect(midReadRes.code).toBe('SNAPSHOT_UNSTABLE');
+    expect(midReadRes.customers).toBeUndefined();
+    expect(midReadRes.meterRecords).toBeUndefined();
+    expect(midReadRes.transactions).toBeUndefined();
+    expect(midReadRes.settings).toBeUndefined();
     const verAfterF2 = envF2.ctx.getDataVersion_();
     expect(envF2.ctx.getDataWriteSeqState_().inProgress).toBe(false);
     expect(envF2.ctx.getDataWriteSeqState_().seq % 2).toBe(0);
@@ -3285,7 +3294,14 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(envF2.ctx.beginDataMutation_()).toBe(-1);
     const readOnSeqErr = envF2.invokePost('getAllData', {}, adminF2);
     envF2.ctx.PropertiesService.getScriptProperties = origGetPropsF2;
-    expect(readOnSeqErr.snapshotUnstable).toBe(true);
+    expect(readOnSeqErr.success).toBe(false);
+    expect(readOnSeqErr.status).toBe('error');
+    expect(readOnSeqErr.retryable).toBe(true);
+    expect(readOnSeqErr.code).toBe('SNAPSHOT_UNSTABLE');
+    expect(readOnSeqErr.customers).toBeUndefined();
+    expect(readOnSeqErr.meterRecords).toBeUndefined();
+    expect(readOnSeqErr.transactions).toBeUndefined();
+    expect(readOnSeqErr.settings).toBeUndefined();
 
     // F-02c: Mutasi aktif 120 detik (>60s lama) TETAP inProgress; mutasi >390 detik dianggap stale dan pulih di beginDataMutation_ berikutnya
     expect(envF2.ctx.DATA_WRITE_STALE_MS).toBeGreaterThanOrEqual(360000);
@@ -3548,6 +3564,117 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(warnOwnerTest).toBe(false);
     expect(domainOwnerTest).toBe(false);
     expect(removedOwnerTest).toEqual([extraEditor]);
+  });
+
+  it('27. Tindak Lanjut Audit f652341 (P1-A authVersion fail-closed, P1-B SNAPSHOT_UNSTABLE, P2 laporan upgrade restricted per sheet)', () => {
+    const env = createBootstrappedEnv();
+    const { token: stalePetToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+    const petVerKey = env.ctx.getUserAuthVersionKey_('petugas1');
+
+    // Naikkan versi aktual petugas1 menjadi 1 (token lama masih memegang authVersion 0)
+    expect(env.ctx.bumpUserAuthVersion_('petugas1')).toBe(1);
+
+    // Simulasikan pembacaan key AIR_AUTH_VER_* melempar error
+    let setCallsDuringErr: Array<{ key: string; val: string }> = [];
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetProps();
+      return {
+        ...base,
+        getProperty: (key: string) => {
+          if (key === petVerKey) {
+            throw new Error('Simulasi ScriptProperties authVersion gagal dibaca');
+          }
+          return base.getProperty(key);
+        },
+        setProperty: (key: string, val: string) => {
+          setCallsDuringErr.push({ key, val });
+          return base.setProperty(key, val);
+        }
+      };
+    };
+
+    // 1. Request terautentikasi gagal fail-closed (retryable, tanpa data, tidak menghapus token)
+    const authErrRes = env.invokePost('getAllData', {}, stalePetToken);
+    expect(authErrRes.success).toBe(false);
+    expect(authErrRes.retryable).toBe(true);
+    expect(authErrRes.code).toBe('AUTH_VERSION_UNAVAILABLE');
+    expect(authErrRes.customers).toBeUndefined();
+    expect(authErrRes.meterRecords).toBeUndefined();
+    expect(authErrRes.transactions).toBeUndefined();
+
+    // 2. Login saat authVersion tidak tersedia -> retryable & tidak membuat token
+    const loginErrRes = env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' });
+    expect(loginErrRes.success).toBe(false);
+    expect(loginErrRes.retryable).toBe(true);
+    expect(loginErrRes.code).toBe('AUTH_VERSION_UNAVAILABLE');
+    expect(loginErrRes.token).toBeUndefined();
+
+    // 3. createSessionToken langsung -> null
+    expect(env.ctx.createSessionToken({ id: 'U002', username: 'petugas1', role: 'petugas', namaLengkap: 'Petugas' }, true)).toBeNull();
+
+    // 4. bumpUserAuthVersion_ saat baca lama gagal -> -1 dan TIDAK menulis versi hasil fallback 0+1=1
+    setCallsDuringErr = [];
+    expect(env.ctx.bumpUserAuthVersion_('petugas1')).toBe(-1);
+    expect(setCallsDuringErr.some(c => c.key === petVerKey)).toBe(false);
+
+    // 5. Pulihkan ScriptProperties -> token lama wajib ditolak authRequired karena versi aktual 1 != 0
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    const afterRestoreRes = env.invokePost('getAllData', {}, stalePetToken);
+    expect(afterRestoreRes.success).toBe(false);
+    expect(afterRestoreRes.authRequired).toBe(true);
+    expect(origGetProps().getProperty(petVerKey)).toBe('1');
+
+    // 6. Nilai authVersion korup (non-numerik) wajib dianggap AUTH_VERSION_UNAVAILABLE, bukan 0
+    origGetProps().setProperty(petVerKey, 'rusak');
+    expect(() => env.ctx.getUserAuthVersion_('petugas1')).toThrow('AUTH_VERSION_UNAVAILABLE');
+    expect(env.ctx.bumpUserAuthVersion_('petugas1')).toBe(-1);
+    origGetProps().setProperty(petVerKey, '1');
+
+    // 7. P2: upgradeCoreSheetsToRestrictedProtection melaporkan status akurat per sheet (tidak mengklaim warning-only sebagai restricted)
+    const origSession = env.ctx.Session;
+    const makeSheetStub = (mode: 'restricted' | 'warning-only' | 'failed') => {
+      if (mode === 'failed') {
+        return {
+          getProtections: () => { throw new Error('Akses sheet ditolak'); },
+          protect: () => { throw new Error('Protect gagal'); }
+        };
+      }
+      let warnOnly = mode === 'warning-only';
+      const prot = {
+        isWarningOnly: () => warnOnly,
+        setWarningOnly: (v: boolean) => { warnOnly = v; },
+        addEditor: () => {
+          if (mode === 'warning-only') throw new Error('Restriksi gagal');
+        },
+        getEditors: () => [],
+        removeEditors: () => {},
+        canDomainEdit: () => false,
+        setDomainEdit: () => {}
+      };
+      return {
+        getProtections: () => (mode === 'warning-only' ? [prot] : []),
+        protect: () => prot
+      };
+    };
+    const fakeSsMap: Record<string, any> = {
+      SETTING: makeSheetStub('restricted'),
+      'DATA PELANGGAN': makeSheetStub('warning-only'),
+      'INPUT METER': makeSheetStub('failed')
+    };
+    env.ctx.Session = { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) };
+    const upgRes = env.ctx.upgradeCoreSheetsToRestrictedProtection({
+      getSheetByName: (name: string) => fakeSsMap[name] || null
+    });
+    env.ctx.Session = origSession;
+    expect(upgRes.success).toBe(false);
+    expect(upgRes.restrictedCount).toBe(1);
+    expect(upgRes.warningOnlyCount).toBe(1);
+    expect(upgRes.failedCount).toBe(1);
+    expect(upgRes.missingCount).toBe(7);
+    expect(upgRes.sheets.find((s: any) => s.sheet === 'SETTING')?.status).toBe('restricted');
+    expect(upgRes.sheets.find((s: any) => s.sheet === 'DATA PELANGGAN')?.status).toBe('warning-only');
+    expect(upgRes.sheets.find((s: any) => s.sheet === 'INPUT METER')?.status).toBe('failed');
   });
 });
 
@@ -3841,5 +3968,21 @@ describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => 
     expect(q[0].payload.meterKini).toBe(123);
     expect(q[0].payload.fotoMeter).toBeUndefined();
     expect(dispatchedEvents).toContain('offline-storage-full');
+  });
+
+  it('I — Guard snapshot frontend: menolak snapshotUnstable:true dan code SNAPSHOT_UNSTABLE, menerima snapshot stabil', () => {
+    expect(isSnapshotUnstableResponse({ status: 'success', dataVersion: 5, customers: [] })).toBe(false);
+    expect(canApplySnapshotResponse({ status: 'success', dataVersion: 5, customers: [] })).toBe(true);
+
+    expect(isSnapshotUnstableResponse({ status: 'success', snapshotUnstable: true, dataVersion: 6, customers: [{ id: 'X' }] })).toBe(true);
+    expect(canApplySnapshotResponse({ status: 'success', snapshotUnstable: true, dataVersion: 6, customers: [{ id: 'X' }] })).toBe(false);
+
+    expect(isSnapshotUnstableResponse({ status: 'error', success: false, retryable: true, code: 'SNAPSHOT_UNSTABLE' })).toBe(true);
+    expect(canApplySnapshotResponse({ status: 'error', success: false, retryable: true, code: 'SNAPSHOT_UNSTABLE' })).toBe(false);
+
+    expect(isSnapshotUnstableResponse({ status: 'error', message: 'Network error' })).toBe(false);
+    expect(canApplySnapshotResponse({ status: 'error', message: 'Network error' })).toBe(false);
+    expect(canApplySnapshotResponse(null)).toBe(false);
+    expect(canApplySnapshotResponse(undefined)).toBe(false);
   });
 });

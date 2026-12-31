@@ -38,6 +38,7 @@ import {
   readQueueAndDeadLetterPhotoRefsSafe,
   OFFLINE_QUEUE_CHANGED_EVENT, OFFLINE_DEAD_LETTER_CHANGED_EVENT,
   REQUIRED_API_VERSION, parseApiVersion, setWritesBlockedByApiVersion,
+  isSnapshotUnstableResponse, canApplySnapshotResponse,
   OfflineActionResult, OfflineRejection, OfflineStorageFullDetail, OfflinePhotoWarningDetail
 } from './utils/offlineSync';
 import { clearPrivatePhotoCache } from './utils/photoLoader';
@@ -2331,13 +2332,24 @@ export default function App() {
         return;
       }
 
-      if (d && d.status === 'success') {
+      if (isSnapshotUnstableResponse(d)) {
+        if (!options?.silent) {
+          showToast(
+            'Data server sedang berubah dan belum dapat dibaca secara konsisten. Coba sinkronkan kembali.',
+            'warning',
+            'Snapshot Server Belum Stabil'
+          );
+        }
+        return;
+      }
+
+      if (canApplySnapshotResponse(d)) {
         updateBackendApiVersion(d.apiVersion);
       }
 
       if (!canApplyPullResult()) return;
 
-      if (d && d.status === 'success') {
+      if (canApplySnapshotResponse(d)) {
         if (
           typeof d.dataVersion === 'number' &&
           Number.isFinite(d.dataVersion) &&
@@ -2448,7 +2460,10 @@ export default function App() {
         window.dispatchEvent(new Event('auth-expired'));
         return;
       }
-      if (!d || d.status !== 'success') {
+      if (isSnapshotUnstableResponse(d)) {
+        throw new Error('SNAPSHOT_UNSTABLE');
+      }
+      if (!canApplySnapshotResponse(d)) {
         throw new Error((d && d.message) || 'Respons tidak valid.');
       }
       if (hasPendingOfflineActions() || hasInflightActions()) {
@@ -2480,6 +2495,14 @@ export default function App() {
       );
     } catch (err: any) {
       if (!isSameSession()) return;
+      if (err?.message === 'SNAPSHOT_UNSTABLE') {
+        showToast(
+          'Data server sedang berubah dan belum dapat dibaca secara konsisten. Riwayat sebelumnya tetap dipertahankan.',
+          'warning',
+          'Snapshot Server Belum Stabil'
+        );
+        return;
+      }
       const msg = err?.name === 'AbortError'
         ? 'Waktu tunggu habis saat memuat semua riwayat (30 detik). Silakan coba lagi.'
         : 'Gagal memuat semua riwayat dari Google Sheets.';

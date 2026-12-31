@@ -1527,7 +1527,18 @@ function loginUserApi(usernameInput, passwordInput) {
   for (var i = 0; i < rows.length; i++) {
     var rowUser = String(rows[i][1] || "").trim();
     if (rowUser && rowUser.toLowerCase() === username.toLowerCase()) {
-      var preLoginAuthVer = getUserAuthVersion_(rowUser);
+      var preLoginAuthVer;
+      try {
+        preLoginAuthVer = getUserAuthVersion_(rowUser);
+      } catch (eAuthVerLogin) {
+        return {
+          success: false,
+          status: "error",
+          retryable: true,
+          code: "AUTH_VERSION_UNAVAILABLE",
+          message: "Layanan autentikasi sedang terganggu. Silakan coba login kembali."
+        };
+      }
       var storedPass = rows[i][2];
       if (!verifyPasswordGas(password, storedPass)) {
         return buildLoginFailedResponse_(recordLoginFailure_(cache, failKey));
@@ -1613,10 +1624,20 @@ function getUserAuthVersion_(username) {
   if (!clean) return 0;
   try {
     var raw = PropertiesService.getScriptProperties().getProperty(getUserAuthVersionKey_(clean));
-    var num = Number(raw);
-    return isFinite(num) && num >= 0 ? Math.floor(num) : 0;
+    // Properti belum pernah dibuat adalah versi awal yang sah (0).
+    if (raw === null || raw === undefined || raw === "") return 0;
+    var str = String(raw).trim();
+    if (!/^\d+$/.test(str)) {
+      throw new Error("AUTH_VERSION_VALUE_INVALID");
+    }
+    var num = Number(str);
+    if (!isFinite(num) || num < 0 || Math.floor(num) !== num) {
+      throw new Error("AUTH_VERSION_VALUE_INVALID");
+    }
+    return num;
   } catch (eVerRead) {
-    return 0;
+    console.error("Gagal membaca authVersion pengguna: " + eVerRead);
+    throw new Error("AUTH_VERSION_UNAVAILABLE");
   }
 }
 
@@ -1741,7 +1762,13 @@ function createSessionToken(userObj, skipScriptLock, expectedAuthVersion) {
   var expiresAt = now + SESSION_TTL_SECONDS * 1000;
   var targetUsername = String((userObj && userObj.username) || "").trim().toLowerCase();
   var indexKey = getUserSessionIndexKey_(targetUsername);
-  var currentAuthVersion = getUserAuthVersion_(targetUsername);
+  var currentAuthVersion;
+  try {
+    currentAuthVersion = getUserAuthVersion_(targetUsername);
+  } catch (eAuthVerCreate) {
+    console.error("Pembuatan sesi dibatalkan: authVersion tidak tersedia.");
+    return null;
+  }
   if (typeof expectedAuthVersion === "number" && expectedAuthVersion !== currentAuthVersion) {
     console.warn("Login dibatalkan karena authVersion akun berubah bersamaan (" + targetUsername + ").");
     return null;
@@ -2022,7 +2049,21 @@ function requireAuth(token, requiredRole, skipActivityWrite, preloadedLookup) {
       }
     };
   }
-  var currentAuthVersion = getUserAuthVersion_(session.username);
+  var currentAuthVersion;
+  try {
+    currentAuthVersion = getUserAuthVersion_(session.username);
+  } catch (eAuthVerReq) {
+    return {
+      ok: false,
+      response: {
+        status: "error",
+        success: false,
+        retryable: true,
+        code: "AUTH_VERSION_UNAVAILABLE",
+        message: "Layanan verifikasi sesi sedang terganggu. Coba lagi sesaat."
+      }
+    };
+  }
   var sessionAuthVersion = (session.authVersion !== undefined && session.authVersion !== null)
     ? (Number(session.authVersion) || 0)
     : 0;
@@ -6505,6 +6546,16 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
     return ambilSemuaData(periodeFilter, session, includeAllHistory, retryAttempt + 1);
   }
 
+  if (snapshotUnstable) {
+    return {
+      success: false,
+      status: "error",
+      retryable: true,
+      code: "SNAPSHOT_UNSTABLE",
+      message: "Data server sedang berubah dan belum dapat dibaca secara konsisten. Silakan coba lagi."
+    };
+  }
+
   var payloadResult = {
     status: "success",
     apiVersion: API_VERSION,
@@ -6523,16 +6574,11 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
     hasOlderHistory: hasOlderHistory,
     includeAllHistory: effectiveIncludeAll
   };
-  if (snapshotUnstable) {
-    payloadResult.snapshotUnstable = true;
-  }
 
-  if (!snapshotUnstable) {
-    try {
-      var serialized = JSON.stringify(payloadResult);
-      writeChunkedAllDataCache_(CacheService.getScriptCache(), cacheKey, serialized, ALL_DATA_CACHE_TTL);
-    } catch (e) {}
-  }
+  try {
+    var serialized = JSON.stringify(payloadResult);
+    writeChunkedAllDataCache_(CacheService.getScriptCache(), cacheKey, serialized, ALL_DATA_CACHE_TTL);
+  } catch (e) {}
 
   return finalizeAllDataForSession_(payloadResult, session);
 }

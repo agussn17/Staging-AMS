@@ -892,6 +892,77 @@ function applyRestrictedSheetProtection_(sheet) {
   return false;
 }
 
+function upgradeCoreSheetsToRestrictedProtection(ssOpt) {
+  var ss = ssOpt || SpreadsheetApp.getActiveSpreadsheet();
+  var coreSheetNames = [
+    "SETTING",
+    "DATA PELANGGAN",
+    "INPUT METER",
+    "PEMBAYARAN",
+    "RIWAYAT PEMBAYARAN",
+    "LAPORAN",
+    "DASHBOARD",
+    "USERS",
+    "AUDIT_LOG",
+    "PENGAJUAN_REVISI"
+  ];
+  var results = [];
+  var restrictedCount = 0;
+  var warningOnlyCount = 0;
+  var failedCount = 0;
+  var missingCount = 0;
+  if (!ss || typeof ss.getSheetByName !== "function") {
+    return {
+      success: false,
+      restrictedCount: 0,
+      warningOnlyCount: 0,
+      failedCount: coreSheetNames.length,
+      missingCount: 0,
+      sheets: []
+    };
+  }
+  for (var i = 0; i < coreSheetNames.length; i++) {
+    var name = coreSheetNames[i];
+    var sheet = ss.getSheetByName(name);
+    if (!sheet) {
+      missingCount++;
+      results.push({ sheet: name, status: "missing" });
+      continue;
+    }
+    var ok = applyRestrictedSheetProtection_(sheet) === true;
+    if (ok) {
+      restrictedCount++;
+      results.push({ sheet: name, status: "restricted" });
+      continue;
+    }
+    var hasWarningOnly = false;
+    try {
+      var prots = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET) || [];
+      for (var p = 0; p < prots.length; p++) {
+        if (typeof prots[p].isWarningOnly === "function" && prots[p].isWarningOnly() === true) {
+          hasWarningOnly = true;
+          break;
+        }
+      }
+    } catch (eCheckWarn) {}
+    if (hasWarningOnly) {
+      warningOnlyCount++;
+      results.push({ sheet: name, status: "warning-only" });
+    } else {
+      failedCount++;
+      results.push({ sheet: name, status: "failed" });
+    }
+  }
+  return {
+    success: warningOnlyCount === 0 && failedCount === 0 && missingCount === 0,
+    restrictedCount: restrictedCount,
+    warningOnlyCount: warningOnlyCount,
+    failedCount: failedCount,
+    missingCount: missingCount,
+    sheets: results
+  };
+}
+
 function applyWarningOnlyProtection_(sheet) {
   if (!sheet || typeof sheet.getProtections !== "function" || typeof sheet.protect !== "function") return false;
   try {

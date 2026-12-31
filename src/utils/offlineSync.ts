@@ -1292,3 +1292,16 @@ export function clearOfflineQueue(onlyCurrentUser = true): void {
     // ignore storage errors
   }
 }
+
+export function isSnapshotUnstableResponse(res: unknown): boolean {
+  if (!res || typeof res !== 'object') return false;
+  const obj = res as { snapshotUnstable?: unknown; code?: unknown };
+  return obj.snapshotUnstable === true || obj.code === 'SNAPSHOT_UNSTABLE';
+}
+
+export function canApplySnapshotResponse(res: unknown): boolean {
+  if (!res || typeof res !== 'object') return false;
+  const obj = res as { status?: unknown };
+  return obj.status === 'success' && !isSnapshotUnstableResponse(res);
+}
+

@@ -3874,14 +3874,20 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
       return storageKey;
     };
 
-    // Legacy undefined & null + eksplisit valid (0 dan "0") -> diterima
+    // Legacy field tidak ada + eksplisit valid (0 dan "0") -> diterima
     const { token: tokOmit } = env.loginAs('petugas1', 'PetugasPass#123');
     mutateSessionAuthVersion(tokOmit, 'omit');
     expect(env.ctx.requireAuth(tokOmit, '', true).ok).toBe(true);
 
+    // Explicit null wajib DITOLAK & token dicabut termasuk jalur cepat skipActivityWrite=true
     const { token: tokNull } = env.loginAs('petugas1', 'PetugasPass#123');
-    mutateSessionAuthVersion(tokNull, 'set', null);
-    expect(env.ctx.requireAuth(tokNull, '', true).ok).toBe(true);
+    const nullStorageKey = mutateSessionAuthVersion(tokNull, 'set', null);
+    const nullAuthRes = env.ctx.requireAuth(tokNull, '', true);
+    expect(nullAuthRes.ok).toBe(false);
+    expect(nullAuthRes.response.authRequired).toBe(true);
+    expect(nullAuthRes.response.code).toBe('SESSION_AUTH_VERSION_INVALID');
+    expect(props.getProperty(nullStorageKey)).toBeNull();
+    expect(cacheObj.get(nullStorageKey)).toBeNull();
 
     const { token: tokZeroNum } = env.loginAs('petugas1', 'PetugasPass#123');
     mutateSessionAuthVersion(tokZeroNum, 'set', 0);
@@ -4074,6 +4080,238 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     const storedGlobal = JSON.parse(String(cacheObj.get('AIR_LOGIN_GLOBAL_RATE') || '{}'));
     expect(storedGlobal.count).toBe(1);
     expect(storedGlobal.resetAt).toBeGreaterThan(Date.now());
+  });
+
+  it('30. Follow-up Review 16e1c897 (P1 null di jalur cepat, P2 transient resetAllDataApi_/changeOwnPasswordApi_, D batas semantik cache)', () => {
+    const env = createBootstrappedEnv();
+    const props = env.ctx.PropertiesService.getScriptProperties();
+    const origGetCache = env.ctx.CacheService.getScriptCache;
+    const cacheObj = origGetCache();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petToken } = env.loginAs('petugas1', 'PetugasPass#123');
+
+    // Tambahkan pelanggan agar terbukti reset tidak pernah berjalan saat error
+    expect(env.invokePost('addCustomer', {
+      id: 'SAFE01',
+      nama: 'Warga Aman Uji Reset',
+      meterAwal: 10,
+      tunggakan: 25000
+    }, adminToken).success).toBe(true);
+    const shPel = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const custCountBefore = shPel.getLastRow();
+
+    // ------------------------------------------------------------------
+    // P1: session.authVersion: null ditolak & dicabut pada jalur cepat getAllData (skipActivityWrite=true)
+    // ------------------------------------------------------------------
+    const { token: nullFastTok } = env.loginAs('petugas1', 'PetugasPass#123');
+    const nullFastKey = env.ctx.getSessionStorageKey_(nullFastTok);
+    const parsedFastSess = JSON.parse(String(props.getProperty(nullFastKey)));
+    parsedFastSess.authVersion = null;
+    const nullFastRaw = JSON.stringify(parsedFastSess);
+    props.setProperty(nullFastKey, nullFastRaw);
+    cacheObj.put(nullFastKey, nullFastRaw, 300);
+
+    const fastGetAllRes = env.invokePost('getAllData', {}, nullFastTok);
+    expect(fastGetAllRes.success).toBe(false);
+    expect(fastGetAllRes.authRequired).toBe(true);
+    expect(fastGetAllRes.code).toBe('SESSION_AUTH_VERSION_INVALID');
+    expect(props.getProperty(nullFastKey)).toBeNull();
+    expect(cacheObj.get(nullFastKey)).toBeNull();
+
+    // Pastikan pesan kredensial normal pada reset & ganti password tidak berubah
+    const normalResetMismatch = env.invokePost('resetAllData', {
+      adminUsername: 'bukanadmin',
+      adminPassword: 'SalahPassword#1'
+    }, adminToken);
+    expect(normalResetMismatch.success).toBe(false);
+    expect(normalResetMismatch.code).toBeUndefined();
+    expect(normalResetMismatch.message).toBe('Verifikasi gagal: Password Admin salah atau akses ditolak.');
+
+    const normalChgpwWrong = env.invokePost('changeOwnPassword', {
+      currentPassword: 'PasswordSaatIniSalah#1',
+      newPassword: 'NewPetugasPass#456'
+    }, petToken);
+    expect(normalChgpwWrong.success).toBe(false);
+    expect(normalChgpwWrong.code).toBeUndefined();
+    expect(normalChgpwWrong.message).toBe('Password saat ini salah.');
+
+    // Bersihkan counter gagal normal sebelum simulasi transient
+    const adminResetFailKey = 'AIR_RESET_FAIL_' + env.ctx.cacheKeyHash_('admin');
+    const petChgpwFailKey = 'AIR_CHGPW_FAIL_' + env.ctx.cacheKeyHash_('petugas1');
+    cacheObj.remove(adminResetFailKey);
+    cacheObj.remove(petChgpwFailKey);
+
+    // ------------------------------------------------------------------
+    // P2a: resetAllDataApi_() — cache.get awal sukses, cache.put gagal (cabang username mismatch & password salah)
+    // ------------------------------------------------------------------
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        put: (key: string, val: string, ttl?: number) => {
+          if (key === adminResetFailKey) {
+            throw new Error('Simulasi cache.put reset gagal');
+          }
+          return base.put(key, val, ttl);
+        }
+      };
+    };
+    const resetMismatchPutFail = env.invokePost('resetAllData', {
+      adminUsername: 'bukanadmin',
+      adminPassword: 'SalahPassword#2'
+    }, adminToken);
+    expect(resetMismatchPutFail.success).toBe(false);
+    expect(resetMismatchPutFail.retryable).toBe(true);
+    expect(resetMismatchPutFail.code).toBe('RATE_LIMIT_UNAVAILABLE');
+    expect(shPel.getLastRow()).toBe(custCountBefore);
+
+    const resetWrongPwPutFail = env.invokePost('resetAllData', {
+      adminUsername: 'admin',
+      adminPassword: 'SalahPassword#3'
+    }, adminToken);
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(resetWrongPwPutFail.success).toBe(false);
+    expect(resetWrongPwPutFail.retryable).toBe(true);
+    expect(resetWrongPwPutFail.code).toBe('RATE_LIMIT_UNAVAILABLE');
+    expect(shPel.getLastRow()).toBe(custCountBefore);
+
+    // ------------------------------------------------------------------
+    // P2b: resetAllDataApi_() — cache.get awal sukses, cache.get ke-2 di dalam recordReauthFailure_ gagal
+    // ------------------------------------------------------------------
+    let resetGetCount = 0;
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (key === adminResetFailKey) {
+            resetGetCount++;
+            if (resetGetCount === 2) {
+              throw new Error('Simulasi cache.get ke-2 reset gagal');
+            }
+          }
+          return base.get(key);
+        }
+      };
+    };
+    const resetWrongPwGet2Fail = env.invokePost('resetAllData', {
+      adminUsername: 'admin',
+      adminPassword: 'SalahPassword#4'
+    }, adminToken);
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(resetGetCount).toBe(2);
+    expect(resetWrongPwGet2Fail.success).toBe(false);
+    expect(resetWrongPwGet2Fail.retryable).toBe(true);
+    expect(resetWrongPwGet2Fail.code).toBe('RATE_LIMIT_UNAVAILABLE');
+    expect(shPel.getLastRow()).toBe(custCountBefore);
+
+    // ------------------------------------------------------------------
+    // P2c: changeOwnPasswordApi_() — cache.get awal sukses, cache.put & cache.get ke-2 gagal
+    // ------------------------------------------------------------------
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        put: (key: string, val: string, ttl?: number) => {
+          if (key === petChgpwFailKey) {
+            throw new Error('Simulasi cache.put chgpw gagal');
+          }
+          return base.put(key, val, ttl);
+        }
+      };
+    };
+    const chgpwPutFail = env.invokePost('changeOwnPassword', {
+      currentPassword: 'PasswordSaatIniSalah#2',
+      newPassword: 'NewPetugasPass#789'
+    }, petToken);
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(chgpwPutFail.success).toBe(false);
+    expect(chgpwPutFail.retryable).toBe(true);
+    expect(chgpwPutFail.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    let chgpwGetCount = 0;
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (key === petChgpwFailKey) {
+            chgpwGetCount++;
+            if (chgpwGetCount === 2) {
+              throw new Error('Simulasi cache.get ke-2 chgpw gagal');
+            }
+          }
+          return base.get(key);
+        }
+      };
+    };
+    const chgpwGet2Fail = env.invokePost('changeOwnPassword', {
+      currentPassword: 'PasswordSaatIniSalah#3',
+      newPassword: 'NewPetugasPass#999'
+    }, petToken);
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(chgpwGetCount).toBe(2);
+    expect(chgpwGet2Fail.success).toBe(false);
+    expect(chgpwGet2Fail.retryable).toBe(true);
+    expect(chgpwGet2Fail.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // Password lama petugas1 tetap berlaku dan password baru ditolak
+    expect(env.invokePost('login', { username: 'petugas1', password: 'NewPetugasPass#789' }).success).toBe(false);
+    expect(env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' }).success).toBe(true);
+
+    // ------------------------------------------------------------------
+    // P2d: Cabang username mismatch resetAllDataApi_ ikut terkunci setelah mencapai ambang percobaan
+    // ------------------------------------------------------------------
+    cacheObj.remove(adminResetFailKey);
+    let lastMismatchRes: any = null;
+    for (let i = 0; i < 5; i++) {
+      lastMismatchRes = env.invokePost('resetAllData', {
+        adminUsername: 'bukanadmin',
+        adminPassword: 'SalahPassword#Loop'
+      }, adminToken);
+    }
+    expect(lastMismatchRes.success).toBe(false);
+    expect(lastMismatchRes.rateLimited).toBe(true);
+    expect(lastMismatchRes.retryAfterSeconds).toBeGreaterThan(0);
+    cacheObj.remove(adminResetFailKey);
+
+    // ------------------------------------------------------------------
+    // D: Validasi semantik parseLoginFailStateJson_ & parseGlobalLoginRateState_
+    // ------------------------------------------------------------------
+    const nowMs = Date.now();
+    // State sah yang dihasilkan kode sendiri wajib diterima
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 0, lockedUntil: 0 }), nowMs).error).toBe(false);
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 4, tier: 0, lockedUntil: 0 }), nowMs).error).toBe(false);
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 1, lockedUntil: nowMs + 30000 }), nowMs).error).toBe(false);
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 2, lockedUntil: nowMs + 600000 }), nowMs).error).toBe(false);
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 1, lockedUntil: nowMs - 1000 }), nowMs).error).toBe(false);
+
+    // State tidak masuk akal secara semantik wajib ditolak
+    const absurdFailStates = [
+      { count: 5, tier: 0, lockedUntil: 0 },
+      { count: 99, tier: 0, lockedUntil: 0 },
+      { count: 0, tier: 0, lockedUntil: nowMs + 30000 },
+      { count: 1, tier: 1, lockedUntil: nowMs + 30000 },
+      { count: 0, tier: 1, lockedUntil: 0 },
+      { count: 0, tier: 2, lockedUntil: nowMs + 86400000 }
+    ];
+    for (const s of absurdFailStates) {
+      expect(env.ctx.parseLoginFailStateJson_(JSON.stringify(s), nowMs).error).toBe(true);
+    }
+
+    // Global state sah diterima (termasuk count > 30 yang dapat terjadi akibat request berulang)
+    expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify({ count: 1, resetAt: nowMs + 60000 }), nowMs).error).toBe(false);
+    expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify({ count: 35, resetAt: nowMs + 30000 }), nowMs).error).toBe(false);
+
+    // Global resetAt terlalu jauh di masa depan wajib ditolak
+    const absurdGlobalStates = [
+      { count: 1, resetAt: nowMs + 120000 },
+      { count: 1, resetAt: nowMs + 86400000 },
+      { count: 1, resetAt: 9999999999999 }
+    ];
+    for (const s of absurdGlobalStates) {
+      expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify(s), nowMs).error).toBe(true);
+    }
   });
 });
 

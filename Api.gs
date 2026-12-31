@@ -1339,7 +1339,10 @@ function isPlainObjectGas_(val) {
   return Boolean(val) && typeof val === "object" && !Array.isArray(val);
 }
 
-function parseLoginFailStateJson_(raw) {
+var LOGIN_LOCKOUT_MAX_FUTURE_SKEW_SECONDS = 300;
+var GLOBAL_LOGIN_MAX_FUTURE_SKEW_SECONDS = 30;
+
+function parseLoginFailStateJson_(raw, nowMsOpt) {
   // Hanya null/undefined yang dianggap cache miss di Apps Script Cache.get().
   if (raw === null || raw === undefined) {
     return { missing: true, error: false, count: 0, tier: 0, lockedUntil: 0 };
@@ -1363,6 +1366,22 @@ function parseLoginFailStateJson_(raw) {
   ) {
     return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
   }
+  // Validasi semantik sesuai state yang sah dari recordReauthFailure_().
+  var nowMs = typeof nowMsOpt === "number" && isFinite(nowMsOpt) ? nowMsOpt : Date.now();
+  var maxLockoutSeconds = LOGIN_LOCKOUT_STEPS_SECONDS[maxTier];
+  var maxLockedUntil = nowMs + (maxLockoutSeconds + LOGIN_LOCKOUT_MAX_FUTURE_SKEW_SECONDS) * 1000;
+  if (parsed.count >= LOGIN_MAX_FAILED_ATTEMPTS) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  if (maxTier > 0 && parsed.tier === 0 && parsed.lockedUntil !== 0) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  if (parsed.tier > 0 && (parsed.count !== 0 || parsed.lockedUntil === 0)) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
+  if (parsed.lockedUntil > maxLockedUntil) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
   return {
     missing: false,
     error: false,
@@ -1372,7 +1391,7 @@ function parseLoginFailStateJson_(raw) {
   };
 }
 
-function parseGlobalLoginRateState_(raw) {
+function parseGlobalLoginRateState_(raw, nowMsOpt) {
   if (raw === null || raw === undefined) {
     return { missing: true, error: false, state: null };
   }
@@ -1392,6 +1411,11 @@ function parseGlobalLoginRateState_(raw) {
   ) {
     return { missing: false, error: true, state: null };
   }
+  var nowMs = typeof nowMsOpt === "number" && isFinite(nowMsOpt) ? nowMsOpt : Date.now();
+  var maxResetAt = nowMs + (GLOBAL_LOGIN_WINDOW_SECONDS + GLOBAL_LOGIN_MAX_FUTURE_SKEW_SECONDS) * 1000;
+  if (state.resetAt > maxResetAt) {
+    return { missing: false, error: true, state: null };
+  }
   return {
     missing: false,
     error: false,
@@ -1402,7 +1426,7 @@ function parseGlobalLoginRateState_(raw) {
 function getLoginFailState_(cache, failKey) {
   try {
     var raw = cache.get(failKey);
-    var parsed = parseLoginFailStateJson_(raw);
+    var parsed = parseLoginFailStateJson_(raw, Date.now());
     if (parsed.error) {
       console.error("Format state rate-limit login tidak valid.");
       return { count: 0, tier: 0, lockedUntil: 0, error: true };
@@ -1428,7 +1452,7 @@ function cekRateLimitGlobalLogin_() {
     var cache = CacheService.getScriptCache();
     var nowMs = Date.now();
     var raw = cache.get(GLOBAL_LOGIN_RATE_KEY);
-    var parsed = parseGlobalLoginRateState_(raw);
+    var parsed = parseGlobalLoginRateState_(raw, nowMs);
     if (parsed.error) {
       console.error("Format state rate-limit login global tidak valid.");
       return { limited: true, transient: true, waitSeconds: 10 };
@@ -1471,7 +1495,7 @@ function catatGagalRateLimitGlobalLogin_() {
     var cache = CacheService.getScriptCache();
     var nowMs = Date.now();
     var raw = cache.get(GLOBAL_LOGIN_RATE_KEY);
-    var parsed = parseGlobalLoginRateState_(raw);
+    var parsed = parseGlobalLoginRateState_(raw, nowMs);
     if (parsed.error) {
       console.error("Format state rate-limit login global korup saat penulisan; tidak ditimpa.");
       return { ok: false, transient: true };
@@ -1569,6 +1593,17 @@ function recordLoginFailure_(cache, failKey) {
     };
   }
   return userWriteRes;
+}
+
+function buildReauthRateLimitUnavailableResponse_(failRes) {
+  return {
+    success: false,
+    status: "error",
+    retryable: true,
+    code: "RATE_LIMIT_UNAVAILABLE",
+    retryAfterSeconds: (failRes && failRes.waitSeconds) || 10,
+    message: "Layanan verifikasi sedang terganggu. Silakan coba lagi sesaat."
+  };
 }
 
 function buildLoginFailedResponse_(failResult) {
@@ -2213,8 +2248,11 @@ function requireAuth(token, requiredRole, skipActivityWrite, preloadedLookup) {
       }
     };
   }
+  var hasStoredAuthVersion = Object.prototype.hasOwnProperty.call(session, "authVersion");
   var sessionAuthVersion = 0;
-  if (session.authVersion !== undefined && session.authVersion !== null) {
+  // Hanya field authVersion yang benar-benar tidak ada (sesi lama) yang dianggap versi 0.
+  // Nilai eksplisit apa pun (termasuk null) wajib lolos validasi safe integer non-negatif.
+  if (hasStoredAuthVersion) {
     var isValidSessionAuthVersion = false;
     var parsedSessionAuthVersion = NaN;
     if (typeof session.authVersion === "number") {
@@ -2232,9 +2270,7 @@ function requireAuth(token, requiredRole, skipActivityWrite, preloadedLookup) {
       }
     }
     if (!isValidSessionAuthVersion) {
-      if (skipActivityWrite !== true) {
-        revokeSessionToken(token);
-      }
+      revokeSessionToken(token);
       return {
         ok: false,
         response: {
@@ -2806,7 +2842,19 @@ function resetAllDataApi_(data, session) {
   }
 
   if (adminUsername.toLowerCase() !== sessionUsername.toLowerCase()) {
-    recordReauthFailure_(cache, failKey);
+    var failResUserMismatch = recordReauthFailure_(cache, failKey);
+    if (failResUserMismatch && failResUserMismatch.transient) {
+      return buildReauthRateLimitUnavailableResponse_(failResUserMismatch);
+    }
+    if (failResUserMismatch && failResUserMismatch.limited && failResUserMismatch.waitSeconds > 0) {
+      return {
+        success: false,
+        status: "error",
+        rateLimited: true,
+        retryAfterSeconds: failResUserMismatch.waitSeconds,
+        message: genericError + " Coba lagi dalam " + formatLockoutWait_(failResUserMismatch.waitSeconds) + "."
+      };
+    }
     return { success: false, status: "error", message: genericError };
   }
 
@@ -2836,7 +2884,10 @@ function resetAllDataApi_(data, session) {
       PASSWORD_HASH_PREFIX + PASSWORD_HASH_ITERATIONS + "$00000000000000000000000000000000$0000000000000000000000000000000000000000000000000000000000000000"
     );
     var failRes = recordReauthFailure_(cache, failKey);
-    if (failRes.limited && failRes.waitSeconds > 0) {
+    if (failRes && failRes.transient) {
+      return buildReauthRateLimitUnavailableResponse_(failRes);
+    }
+    if (failRes && failRes.limited && failRes.waitSeconds > 0) {
       return {
         success: false,
         status: "error",
@@ -3003,7 +3054,10 @@ function changeOwnPasswordApi_(data, session, currentToken) {
 
   if (!verifyPasswordGas(currentPassword, storedPass)) {
     var failRes = recordReauthFailure_(cache, failKey);
-    if (failRes.limited && failRes.waitSeconds > 0) {
+    if (failRes && failRes.transient) {
+      return buildReauthRateLimitUnavailableResponse_(failRes);
+    }
+    if (failRes && failRes.limited && failRes.waitSeconds > 0) {
       return {
         success: false,
         status: "error",

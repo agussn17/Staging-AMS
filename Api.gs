@@ -5843,14 +5843,24 @@ function beginDataMutation_() {
       console.error("Gagal menandai awal mutasi seqlock: status sebelumnya tidak dapat dibaca.");
       return -1;
     }
-    var baseEven = (state.seq % 2 === 1) ? state.seq + 1 : state.seq;
+    var prevWasOdd = (state.seq % 2) === 1;
+    var prevStartedAt = state.startedAt;
+    var baseEven = prevWasOdd ? state.seq + 1 : state.seq;
     var oddSeq = baseEven + 1;
     // Tulis timestamp terlebih dulu agar pembaca yang melihat seq ganjil selalu memiliki ts yang valid
     props.setProperty(DATA_WRITE_TS_PROP_KEY, String(Date.now()));
     try {
       props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(oddSeq));
     } catch (eSeq) {
-      try { props.deleteProperty(DATA_WRITE_TS_PROP_KEY); } catch (eCleanTs) {}
+      try {
+        if (prevWasOdd && prevStartedAt > 0) {
+          // F-02-R1: pulihkan timestamp lama bila sequence sebelumnya masih ganjil/stale
+          // agar status tidak berubah menjadi startedAt=0 (inProgress permanen).
+          props.setProperty(DATA_WRITE_TS_PROP_KEY, String(prevStartedAt));
+        } else if (!prevWasOdd) {
+          props.deleteProperty(DATA_WRITE_TS_PROP_KEY);
+        }
+      } catch (eCleanTs) {}
       throw eSeq;
     }
     return oddSeq;

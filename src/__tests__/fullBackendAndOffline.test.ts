@@ -3409,6 +3409,146 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(newWarnFlag).toBe(true);
     envF2.ctx.Session = origSession;
   });
+
+  it('26. Tindak Lanjut Audit fe52774 (F-02-R1 rollback TS ganjil/stale, F-02-R2 urutan monoton saveMeter+foto, F-05 email kosong & owner)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+
+    // F-02-R1: Sequence lama ganjil/stale (7, oldTs) + gagal menulis SEQ baru (9) -> TS lama dipulihkan (tidak dihapus!)
+    const propsR1 = origGetProps();
+    const oldTs = Date.now() - 400000;
+    propsR1.setProperty('AIR_DATA_WRITE_SEQ', '7');
+    propsR1.setProperty('AIR_DATA_WRITE_TS', String(oldTs));
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetProps();
+      return {
+        ...base,
+        setProperty: (key: string, val: string) => {
+          if (key === 'AIR_DATA_WRITE_SEQ') {
+            throw new Error('Simulasi gagal menulis AIR_DATA_WRITE_SEQ saat pemulihan stale');
+          }
+          return base.setProperty(key, val);
+        }
+      };
+    };
+    const r1Abort = env.invokePost('addCustomer', {
+      id: 'R1FAIL',
+      nama: 'Gagal Recover Stale',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminToken);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    expect(r1Abort.success).toBe(false);
+    expect(r1Abort.code).toBe('SNAPSHOT_LOCK_UNAVAILABLE');
+    expect(origGetProps().getProperty('AIR_DATA_WRITE_SEQ')).toBe('7');
+    expect(origGetProps().getProperty('AIR_DATA_WRITE_TS')).toBe(String(oldTs));
+    const afterR1State = env.ctx.getDataWriteSeqState_();
+    expect(afterR1State.seq).toBe(7);
+    expect(afterR1State.stale).toBe(true);
+    expect(afterR1State.inProgress).toBe(false);
+    // Setelah ScriptProperties pulih, mutasi berikutnya berhasil pulih ke seq 9 -> 10
+    expect(env.invokePost('addCustomer', {
+      id: 'R1OK01',
+      nama: 'Pulih Dari Stale',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminToken).success).toBe(true);
+    expect(env.ctx.getDataWriteSeqState_().seq).toBe(10);
+    expect(env.ctx.getDataWriteSeqState_().inProgress).toBe(false);
+
+    // F-02-R2: Jalur sukses saveMeter dengan foto mencatat transisi sequence monoton (tidak turun kembali dari 4 ke 2)
+    origGetProps().deleteProperty('AIR_DATA_WRITE_SEQ');
+    origGetProps().deleteProperty('AIR_DATA_WRITE_TS');
+    expect(env.invokePost('addCustomer', {
+      id: 'R2PHT1',
+      nama: 'Foto Monoton',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminToken).success).toBe(true);
+    // Setelah addCustomer di atas, sequence berada di 2 (genap)
+    expect(env.ctx.getDataWriteSeqState_().seq).toBe(2);
+    const seqWrites: number[] = [];
+    const origUpload = env.ctx.simpanFotoMeterKeDrive;
+    env.ctx.simpanFotoMeterKeDrive = () => 'https://drive.google.com/file/d/VALID_MONO_PHOTO/view';
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetProps();
+      return {
+        ...base,
+        setProperty: (key: string, val: string) => {
+          if (key === 'AIR_DATA_WRITE_SEQ') {
+            seqWrites.push(parseInt(val, 10));
+          }
+          return base.setProperty(key, val);
+        }
+      };
+    };
+    const monoRes = env.invokePost('saveMeter', {
+      id: 'R2PHT1',
+      meterKini: 18,
+      periode: 'Desember 2026',
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'MTR-MONO-001'
+    }, adminToken);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    env.ctx.simpanFotoMeterKeDrive = origUpload;
+    expect(monoRes.success).toBe(true);
+    expect(monoRes.fotoUrl).toBe('https://drive.google.com/file/d/VALID_MONO_PHOTO/view');
+    expect(seqWrites).toEqual([3, 4, 5, 6]);
+    expect(env.ctx.getDataWriteSeqState_().seq).toBe(6);
+    expect(env.ctx.getDataWriteSeqState_().inProgress).toBe(false);
+    expect(origGetProps().getProperty('AIR_DATA_WRITE_TS')).toBeNull();
+    const r2Row = env.ss.getSheetByName('INPUT METER')!.getDataRange().getValues().find((r: any[]) => String(r[0]).trim() === 'R2PHT1');
+    expect(String(r2Row?.[10] || '').trim()).toBe('https://drive.google.com/file/d/VALID_MONO_PHOTO/view');
+
+    // F-05a (email effective user kosong): tidak memanggil removeEditors secara membabi buta, warningOnly dipulihkan, return false
+    const origSession = env.ctx.Session;
+    let warnEmpty = true;
+    let removeCalledWhenEmpty = false;
+    const emptyEmailProt = {
+      isWarningOnly: () => warnEmpty,
+      setWarningOnly: (v: boolean) => { warnEmpty = v; },
+      addEditor: () => {},
+      getEditors: () => [{ getEmail: () => 'staff@example.com' }],
+      removeEditors: () => { removeCalledWhenEmpty = true; },
+      canDomainEdit: () => false,
+      setDomainEdit: () => {}
+    };
+    env.ctx.Session = { getEffectiveUser: () => ({ getEmail: () => '' }) };
+    expect(env.ctx.applyRestrictedSheetProtection_({
+      getProtections: () => [emptyEmailProt],
+      protect: () => emptyEmailProt
+    })).toBe(false);
+    expect(removeCalledWhenEmpty).toBe(false);
+    expect(warnEmpty).toBe(true);
+
+    // F-05b (owner spreadsheet berbeda dari effective user): owner dan effective user sama-sama dikecualikan dari removeEditors
+    const adminMe = { getEmail: () => 'admin@example.com' };
+    const ssOwner = { getEmail: () => 'Owner@Example.com' };
+    const extraEditor = { getEmail: () => 'petugas@example.com' };
+    let warnOwnerTest = true;
+    let removedOwnerTest: any[] = [];
+    let domainOwnerTest = true;
+    const ownerProt = {
+      isWarningOnly: () => warnOwnerTest,
+      setWarningOnly: (v: boolean) => { warnOwnerTest = v; },
+      addEditor: () => {},
+      getEditors: () => [adminMe, ssOwner, extraEditor],
+      removeEditors: (arr: any[]) => { removedOwnerTest = arr; },
+      canDomainEdit: () => domainOwnerTest,
+      setDomainEdit: (v: boolean) => { domainOwnerTest = v; }
+    };
+    env.ctx.Session = { getEffectiveUser: () => adminMe };
+    expect(env.ctx.applyRestrictedSheetProtection_({
+      getParent: () => ({ getOwner: () => ssOwner }),
+      getProtections: () => [ownerProt],
+      protect: () => ownerProt
+    })).toBe(true);
+    env.ctx.Session = origSession;
+    expect(warnOwnerTest).toBe(false);
+    expect(domainOwnerTest).toBe(false);
+    expect(removedOwnerTest).toEqual([extraEditor]);
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

@@ -822,6 +822,15 @@ function applyRestrictedSheetProtection_(sheet) {
       try {
         var me = Session.getEffectiveUser();
         var myEmail = getUserEmailLower_(me);
+        var ownerEmail = "";
+        try {
+          if (typeof sheet.getParent === "function") {
+            var parentSs = sheet.getParent();
+            if (parentSs && typeof parentSs.getOwner === "function") {
+              ownerEmail = getUserEmailLower_(parentSs.getOwner());
+            }
+          }
+        } catch (eOwnerRead) {}
         if (wasWarningOnly && typeof protection.setWarningOnly === "function") {
           protection.setWarningOnly(false);
         }
@@ -830,9 +839,19 @@ function applyRestrictedSheetProtection_(sheet) {
         var toRemove = [];
         for (var i = 0; i < currentEditors.length; i++) {
           var ed = currentEditors[i];
+          if (ed === me) continue;
           var edEmail = getUserEmailLower_(ed);
           if (myEmail && edEmail === myEmail) continue;
+          if (ownerEmail && edEmail === ownerEmail) continue;
           toRemove.push(ed);
+        }
+        if (toRemove.length > 0 && !myEmail) {
+          // Email effective user kosong sehingga identitas tidak dapat dipastikan terhadap daftar editor;
+          // jangan memanggil removeEditors() secara membabi buta karena berisiko gagal menghapus owner/current user.
+          if (typeof protection.setWarningOnly === "function" && (!isExisting || wasWarningOnly)) {
+            try { protection.setWarningOnly(true); } catch (eRestoreEmptyMail) {}
+          }
+          return false;
         }
         if (toRemove.length > 0) {
           protection.removeEditors(toRemove);

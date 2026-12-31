@@ -112,6 +112,16 @@ function doPost(e) {
   // Layani login DI LUAR LockService utama dengan rate-limit global & per-user
   if (action === "login") {
     var globalLoginStatus = cekRateLimitGlobalLogin_();
+    if (globalLoginStatus.transient) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        status: "error",
+        retryable: true,
+        code: "RATE_LIMIT_UNAVAILABLE",
+        retryAfterSeconds: globalLoginStatus.waitSeconds || 10,
+        message: "Layanan keamanan login sedang terganggu. Silakan coba lagi sesaat."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
     if (globalLoginStatus.limited) {
       return ContentService.createTextOutput(JSON.stringify({
         success: false,
@@ -123,6 +133,16 @@ function doPost(e) {
       })).setMimeType(ContentService.MimeType.JSON);
     }
     var preLockStatus = isLoginRateLimited_(data && data.username);
+    if (preLockStatus.transient) {
+      return ContentService.createTextOutput(JSON.stringify({
+        success: false,
+        status: "error",
+        retryable: true,
+        code: "RATE_LIMIT_UNAVAILABLE",
+        retryAfterSeconds: preLockStatus.waitSeconds || 10,
+        message: "Layanan keamanan login sedang terganggu. Silakan coba lagi sesaat."
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
     if (preLockStatus.limited) {
       return ContentService.createTextOutput(JSON.stringify({
         success: false,
@@ -1310,17 +1330,24 @@ function formatLockoutWait_(waitSeconds) {
 function getLoginFailState_(cache, failKey) {
   try {
     var raw = cache.get(failKey);
-    if (!raw) return { count: 0, tier: 0, lockedUntil: 0 };
+    if (raw === null || raw === undefined || raw === "") {
+      return { count: 0, tier: 0, lockedUntil: 0, error: false };
+    }
     var parsed = JSON.parse(raw);
     if (parsed && typeof parsed === "object") {
       return {
         count: typeof parsed.count === "number" ? parsed.count : 0,
         tier: typeof parsed.tier === "number" ? parsed.tier : 0,
-        lockedUntil: typeof parsed.lockedUntil === "number" ? parsed.lockedUntil : 0
+        lockedUntil: typeof parsed.lockedUntil === "number" ? parsed.lockedUntil : 0,
+        error: false
       };
     }
-  } catch (e) {}
-  return { count: 0, tier: 0, lockedUntil: 0 };
+    console.error("Format state rate-limit login tidak valid.");
+    return { count: 0, tier: 0, lockedUntil: 0, error: true };
+  } catch (e) {
+    console.error("Gagal membaca state rate-limit login dari CacheService: " + e);
+    return { count: 0, tier: 0, lockedUntil: 0, error: true };
+  }
 }
 
 var GLOBAL_LOGIN_RATE_KEY = "AIR_LOGIN_GLOBAL_RATE";
@@ -1332,18 +1359,27 @@ function cekRateLimitGlobalLogin_() {
     var cache = CacheService.getScriptCache();
     var nowMs = Date.now();
     var raw = cache.get(GLOBAL_LOGIN_RATE_KEY);
-    if (!raw) return { limited: false, waitSeconds: 0 };
+    if (raw === null || raw === undefined || raw === "") {
+      return { limited: false, waitSeconds: 0, transient: false };
+    }
     var state = JSON.parse(raw);
-    if (!state || !state.resetAt || state.resetAt <= nowMs) {
-      return { limited: false, waitSeconds: 0 };
+    if (!state || typeof state !== "object") {
+      console.error("Format state rate-limit login global tidak valid.");
+      return { limited: true, transient: true, waitSeconds: 10 };
+    }
+    if (!state.resetAt || state.resetAt <= nowMs) {
+      return { limited: false, waitSeconds: 0, transient: false };
     }
     var currentCount = Number(state.count) || 0;
     if (currentCount >= GLOBAL_LOGIN_MAX_PER_WINDOW) {
       var waitSeconds = Math.max(1, Math.ceil((state.resetAt - nowMs) / 1000));
-      return { limited: true, waitSeconds: waitSeconds };
+      return { limited: true, waitSeconds: waitSeconds, transient: false };
     }
-  } catch (e) {}
-  return { limited: false, waitSeconds: 0 };
+    return { limited: false, waitSeconds: 0, transient: false };
+  } catch (e) {
+    console.error("Gagal membaca rate-limit login global dari CacheService: " + e);
+    return { limited: true, transient: true, waitSeconds: 10 };
+  }
 }
 
 function catatGagalRateLimitGlobalLogin_() {
@@ -1390,28 +1426,38 @@ function catatGagalRateLimitGlobalLogin_() {
 
 function isLoginRateLimited_(usernameInput) {
   var username = String(usernameInput || "").trim();
-  if (!username) return { limited: false, waitSeconds: 0, waitMinutes: 0 };
+  if (!username) return { limited: false, waitSeconds: 0, waitMinutes: 0, transient: false };
   try {
     var cache = CacheService.getScriptCache();
     var failKey = "AIR_LOGIN_FAIL_" + cacheKeyHash_(username);
     var failState = getLoginFailState_(cache, failKey);
+    if (failState.error) {
+      return { limited: true, transient: true, waitSeconds: 10, waitMinutes: 1 };
+    }
     var nowMs = Date.now();
     if (failState.lockedUntil > nowMs) {
       var waitSeconds = Math.max(1, Math.ceil((failState.lockedUntil - nowMs) / 1000));
       return {
         limited: true,
+        transient: false,
         waitSeconds: waitSeconds,
         waitMinutes: Math.max(1, Math.ceil(waitSeconds / 60))
       };
     }
-  } catch (e) {}
-  return { limited: false, waitSeconds: 0, waitMinutes: 0 };
+    return { limited: false, waitSeconds: 0, waitMinutes: 0, transient: false };
+  } catch (e) {
+    console.error("Gagal memeriksa rate-limit login pengguna dari CacheService: " + e);
+    return { limited: true, transient: true, waitSeconds: 10, waitMinutes: 1 };
+  }
 }
 
 function recordReauthFailure_(cache, failKey) {
   try {
     var nowMs = Date.now();
     var state = getLoginFailState_(cache, failKey);
+    if (state.error) {
+      return { limited: true, transient: true, waitSeconds: 10, count: 0, tier: 0 };
+    }
     var nextCount = state.count + 1;
     var nextTier = state.tier;
     var lockedUntil = state.lockedUntil > nowMs ? state.lockedUntil : 0;
@@ -1429,7 +1475,8 @@ function recordReauthFailure_(cache, failKey) {
     cache.put(failKey, JSON.stringify({ count: nextCount, tier: nextTier, lockedUntil: lockedUntil }), ttl);
     return { limited: waitSeconds > 0, waitSeconds: waitSeconds, count: nextCount, tier: nextTier };
   } catch (e) {
-    return { limited: false, waitSeconds: 0, count: 0, tier: 0 };
+    console.error("Gagal mencatat kegagalan autentikasi ke CacheService: " + e);
+    return { limited: true, transient: true, waitSeconds: 10, count: 0, tier: 0 };
   }
 }
 
@@ -1439,6 +1486,16 @@ function recordLoginFailure_(cache, failKey) {
 }
 
 function buildLoginFailedResponse_(failResult) {
+  if (failResult && failResult.transient) {
+    return {
+      success: false,
+      status: "error",
+      retryable: true,
+      code: "RATE_LIMIT_UNAVAILABLE",
+      retryAfterSeconds: failResult.waitSeconds || 10,
+      message: "Layanan keamanan login sedang terganggu. Silakan coba lagi sesaat."
+    };
+  }
   if (failResult && failResult.limited) {
     return {
       success: false,
@@ -1624,14 +1681,15 @@ function getUserAuthVersion_(username) {
   if (!clean) return 0;
   try {
     var raw = PropertiesService.getScriptProperties().getProperty(getUserAuthVersionKey_(clean));
-    // Properti belum pernah dibuat adalah versi awal yang sah (0).
-    if (raw === null || raw === undefined || raw === "") return 0;
+    // Hanya properti yang benar-benar belum ada (null/undefined) yang berarti versi awal 0.
+    // String kosong (""), whitespace, atau nilai di luar safe integer dianggap korup (fail-closed).
+    if (raw === null || raw === undefined) return 0;
     var str = String(raw).trim();
     if (!/^\d+$/.test(str)) {
       throw new Error("AUTH_VERSION_VALUE_INVALID");
     }
     var num = Number(str);
-    if (!isFinite(num) || num < 0 || Math.floor(num) !== num) {
+    if (!isFinite(num) || num < 0 || Math.floor(num) !== num || num > 9007199254740991) {
       throw new Error("AUTH_VERSION_VALUE_INVALID");
     }
     return num;
@@ -2603,6 +2661,15 @@ function resetAllDataApi_(data, session) {
   var cache = CacheService.getScriptCache();
   var failKey = "AIR_RESET_FAIL_" + cacheKeyHash_(sessionUsername);
   var failState = getLoginFailState_(cache, failKey);
+  if (failState.error) {
+    return {
+      success: false,
+      status: "error",
+      retryable: true,
+      code: "RATE_LIMIT_UNAVAILABLE",
+      message: "Layanan verifikasi sedang terganggu. Silakan coba lagi sesaat."
+    };
+  }
   var nowMs = Date.now();
   if (failState.lockedUntil > nowMs) {
     var waitSec = Math.max(1, Math.ceil((failState.lockedUntil - nowMs) / 1000));
@@ -2748,6 +2815,15 @@ function changeOwnPasswordApi_(data, session, currentToken) {
   var cache = CacheService.getScriptCache();
   var failKey = "AIR_CHGPW_FAIL_" + cacheKeyHash_(session.username);
   var failState = getLoginFailState_(cache, failKey);
+  if (failState.error) {
+    return {
+      success: false,
+      status: "error",
+      retryable: true,
+      code: "RATE_LIMIT_UNAVAILABLE",
+      message: "Layanan verifikasi sedang terganggu. Silakan coba lagi sesaat."
+    };
+  }
   var nowMs = Date.now();
   if (failState.lockedUntil > nowMs) {
     var waitSec = Math.max(1, Math.ceil((failState.lockedUntil - nowMs) / 1000));

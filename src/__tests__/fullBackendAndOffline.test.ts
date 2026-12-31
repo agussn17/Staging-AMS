@@ -3676,6 +3676,171 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(upgRes.sheets.find((s: any) => s.sheet === 'DATA PELANGGAN')?.status).toBe('warning-only');
     expect(upgRes.sheets.find((s: any) => s.sheet === 'INPUT METER')?.status).toBe('failed');
   });
+
+  it('28. Tindak Lanjut Review 1d277227 (P1-A authVersion kosong/whitespace/unsafe-int & lock-reread, P2 upgrade log/try-catch, P2 CacheService rate-limit fail-closed)', () => {
+    const env = createBootstrappedEnv();
+    const { token: petToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+    const origGetCache = env.ctx.CacheService.getScriptCache;
+    const props = origGetProps();
+    const petVerKey = env.ctx.getUserAuthVersionKey_('petugas1');
+
+    // P1-A1: Properti belum ada (null) -> 0 sah
+    props.deleteProperty(petVerKey);
+    expect(props.getProperty(petVerKey)).toBeNull();
+    expect(env.ctx.getUserAuthVersion_('petugas1')).toBe(0);
+
+    // P1-A2: Properti ada bernilai "" (string kosong) -> AUTH_VERSION_UNAVAILABLE (bukan 0!)
+    props.setProperty(petVerKey, '');
+    expect(() => env.ctx.getUserAuthVersion_('petugas1')).toThrow('AUTH_VERSION_UNAVAILABLE');
+    expect(env.ctx.bumpUserAuthVersion_('petugas1')).toBe(-1);
+    const emptyVerReq = env.invokePost('getAllData', {}, petToken);
+    expect(emptyVerReq.success).toBe(false);
+    expect(emptyVerReq.retryable).toBe(true);
+    expect(emptyVerReq.code).toBe('AUTH_VERSION_UNAVAILABLE');
+    expect(emptyVerReq.customers).toBeUndefined();
+
+    // P1-A3: Whitespace & integer di luar safe integer (> 9007199254740991) -> AUTH_VERSION_UNAVAILABLE
+    props.setProperty(petVerKey, '   ');
+    expect(() => env.ctx.getUserAuthVersion_('petugas1')).toThrow('AUTH_VERSION_UNAVAILABLE');
+    props.setProperty(petVerKey, '9007199254740992');
+    expect(() => env.ctx.getUserAuthVersion_('petugas1')).toThrow('AUTH_VERSION_UNAVAILABLE');
+    props.deleteProperty(petVerKey);
+
+    // P1-A4: createSessionToken() pembacaan awal berhasil (0), tetapi pembacaan kedua di dalam lock gagal -> return null
+    let verReadCount = 0;
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetProps();
+      return {
+        ...base,
+        getProperty: (key: string) => {
+          if (key === petVerKey) {
+            verReadCount++;
+            if (verReadCount === 2) {
+              throw new Error('Simulasi gagal baca authVersion di dalam lock');
+            }
+            return '0';
+          }
+          return base.getProperty(key);
+        }
+      };
+    };
+    const tokLockFail = env.ctx.createSessionToken(
+      { id: 'U002', username: 'petugas1', role: 'petugas', namaLengkap: 'Petugas' },
+      false,
+      0
+    );
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    expect(verReadCount).toBe(2);
+    expect(tokLockFail).toBeNull();
+
+    // P2-Sheet: ss.getSheetByName('PEMBAYARAN') melempar error -> tetap lanjut ke seluruh 10 sheet dan mencetak ringkasan Logger.log
+    const origLogger = env.ctx.Logger;
+    const origSession = env.ctx.Session;
+    const loggedLines: string[] = [];
+    env.ctx.Logger = { log: (msg: string) => { loggedLines.push(String(msg)); } };
+    env.ctx.Session = { getEffectiveUser: () => ({ getEmail: () => 'owner@example.com' }) };
+    const makeOkSheet = () => {
+      let w = false;
+      const prot = {
+        isWarningOnly: () => w,
+        setWarningOnly: (v: boolean) => { w = v; },
+        addEditor: () => {},
+        getEditors: () => [],
+        removeEditors: () => {},
+        canDomainEdit: () => false,
+        setDomainEdit: () => {}
+      };
+      return { getProtections: () => [], protect: () => prot };
+    };
+    const upgErrRes = env.ctx.upgradeCoreSheetsToRestrictedProtection({
+      getSheetByName: (name: string) => {
+        if (name === 'PEMBAYARAN') throw new Error('Sheet service timeout');
+        return makeOkSheet();
+      }
+    });
+    env.ctx.Logger = origLogger;
+    env.ctx.Session = origSession;
+    expect(upgErrRes.success).toBe(false);
+    expect(upgErrRes.restrictedCount).toBe(9);
+    expect(upgErrRes.failedCount).toBe(1);
+    expect(upgErrRes.sheets.length).toBe(10);
+    const pembStatus = upgErrRes.sheets.find((s: any) => s.sheet === 'PEMBAYARAN');
+    expect(pembStatus?.status).toBe('failed');
+    expect(pembStatus?.error).toContain('Sheet service timeout');
+    expect(loggedLines.length).toBe(1);
+    expect(loggedLines[0]).toContain('PEMBAYARAN');
+
+    // P2-RateLimit-1: CacheService.get() melempar error saat cek rate-limit global -> login fail-closed (RATE_LIMIT_UNAVAILABLE)
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (key === 'AIR_LOGIN_GLOBAL_RATE') throw new Error('Cache global mati');
+          return base.get(key);
+        }
+      };
+    };
+    const globalErrLogin = env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' });
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(globalErrLogin.success).toBe(false);
+    expect(globalErrLogin.retryable).toBe(true);
+    expect(globalErrLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // P2-RateLimit-2: CacheService.get() melempar error saat cek rate-limit per-user -> login fail-closed (RATE_LIMIT_UNAVAILABLE)
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (String(key).indexOf('AIR_LOGIN_FAIL_') === 0) throw new Error('Cache user mati');
+          return base.get(key);
+        }
+      };
+    };
+    const userErrLogin = env.invokePost('login', { username: 'petugas1', password: 'PetugasPass#123' });
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(userErrLogin.success).toBe(false);
+    expect(userErrLogin.retryable).toBe(true);
+    expect(userErrLogin.code).toBe('RATE_LIMIT_UNAVAILABLE');
+
+    // P2-RateLimit-3: JSON korup pada global/per-user rate-limit tidak dianggap counter 0 dan recordReauthFailure_ tidak menimpa cache korup
+    const cacheObj = origGetCache();
+    cacheObj.put('AIR_LOGIN_GLOBAL_RATE', '{korup', 60);
+    const corruptGlobal = env.ctx.cekRateLimitGlobalLogin_();
+    expect(corruptGlobal.limited).toBe(true);
+    expect(corruptGlobal.transient).toBe(true);
+    cacheObj.remove('AIR_LOGIN_GLOBAL_RATE');
+
+    cacheObj.put('AIR_LOGIN_FAIL_CORRUPT_TEST', '{korup', 60);
+    const corruptFail = env.ctx.getLoginFailState_(cacheObj, 'AIR_LOGIN_FAIL_CORRUPT_TEST');
+    expect(corruptFail.error).toBe(true);
+    const recErr = env.ctx.recordReauthFailure_(cacheObj, 'AIR_LOGIN_FAIL_CORRUPT_TEST');
+    expect(recErr.transient).toBe(true);
+    expect(cacheObj.get('AIR_LOGIN_FAIL_CORRUPT_TEST')).toBe('{korup');
+    cacheObj.remove('AIR_LOGIN_FAIL_CORRUPT_TEST');
+
+    // P2-RateLimit-4: changeOwnPassword saat cache AIR_CHGPW_FAIL_* gagal dibaca -> retryable RATE_LIMIT_UNAVAILABLE
+    env.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCache();
+      return {
+        ...base,
+        get: (key: string) => {
+          if (String(key).indexOf('AIR_CHGPW_FAIL_') === 0) throw new Error('Cache chgpw mati');
+          return base.get(key);
+        }
+      };
+    };
+    const chgpwErr = env.invokePost('changeOwnPassword', {
+      currentPassword: 'PetugasPass#123',
+      newPassword: 'NewPetugasPass#456'
+    }, petToken);
+    env.ctx.CacheService.getScriptCache = origGetCache;
+    expect(chgpwErr.success).toBe(false);
+    expect(chgpwErr.retryable).toBe(true);
+    expect(chgpwErr.code).toBe('RATE_LIMIT_UNAVAILABLE');
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

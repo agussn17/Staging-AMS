@@ -912,7 +912,7 @@ function upgradeCoreSheetsToRestrictedProtection(ssOpt) {
   var failedCount = 0;
   var missingCount = 0;
   if (!ss || typeof ss.getSheetByName !== "function") {
-    return {
+    var invalidRes = {
       success: false,
       restrictedCount: 0,
       warningOnlyCount: 0,
@@ -920,40 +920,49 @@ function upgradeCoreSheetsToRestrictedProtection(ssOpt) {
       missingCount: 0,
       sheets: []
     };
+    if (typeof Logger !== "undefined" && typeof Logger.log === "function") {
+      try { Logger.log(JSON.stringify(invalidRes, null, 2)); } catch (eLogInv) {}
+    }
+    return invalidRes;
   }
   for (var i = 0; i < coreSheetNames.length; i++) {
     var name = coreSheetNames[i];
-    var sheet = ss.getSheetByName(name);
-    if (!sheet) {
-      missingCount++;
-      results.push({ sheet: name, status: "missing" });
-      continue;
-    }
-    var ok = applyRestrictedSheetProtection_(sheet) === true;
-    if (ok) {
-      restrictedCount++;
-      results.push({ sheet: name, status: "restricted" });
-      continue;
-    }
-    var hasWarningOnly = false;
     try {
-      var prots = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET) || [];
-      for (var p = 0; p < prots.length; p++) {
-        if (typeof prots[p].isWarningOnly === "function" && prots[p].isWarningOnly() === true) {
-          hasWarningOnly = true;
-          break;
-        }
+      var sheet = ss.getSheetByName(name);
+      if (!sheet) {
+        missingCount++;
+        results.push({ sheet: name, status: "missing" });
+        continue;
       }
-    } catch (eCheckWarn) {}
-    if (hasWarningOnly) {
-      warningOnlyCount++;
-      results.push({ sheet: name, status: "warning-only" });
-    } else {
+      var ok = applyRestrictedSheetProtection_(sheet) === true;
+      if (ok) {
+        restrictedCount++;
+        results.push({ sheet: name, status: "restricted" });
+        continue;
+      }
+      var hasWarningOnly = false;
+      try {
+        var prots = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET) || [];
+        for (var p = 0; p < prots.length; p++) {
+          if (typeof prots[p].isWarningOnly === "function" && prots[p].isWarningOnly() === true) {
+            hasWarningOnly = true;
+            break;
+          }
+        }
+      } catch (eCheckWarn) {}
+      if (hasWarningOnly) {
+        warningOnlyCount++;
+        results.push({ sheet: name, status: "warning-only" });
+      } else {
+        failedCount++;
+        results.push({ sheet: name, status: "failed" });
+      }
+    } catch (eSheet) {
       failedCount++;
-      results.push({ sheet: name, status: "failed" });
+      results.push({ sheet: name, status: "failed", error: String(eSheet) });
     }
   }
-  return {
+  var summary = {
     success: warningOnlyCount === 0 && failedCount === 0 && missingCount === 0,
     restrictedCount: restrictedCount,
     warningOnlyCount: warningOnlyCount,
@@ -961,6 +970,10 @@ function upgradeCoreSheetsToRestrictedProtection(ssOpt) {
     missingCount: missingCount,
     sheets: results
   };
+  if (typeof Logger !== "undefined" && typeof Logger.log === "function") {
+    try { Logger.log(JSON.stringify(summary, null, 2)); } catch (eLogSum) {}
+  }
+  return summary;
 }
 
 function applyWarningOnlyProtection_(sheet) {

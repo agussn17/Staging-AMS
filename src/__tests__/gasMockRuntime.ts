@@ -1356,6 +1356,7 @@ export function createGasMockRuntime(options?: { rootDir?: string }): GasMockEnv
         deleteProperty: (k: string) => {
           properties.delete(k);
         },
+        getKeys: () => Array.from(properties.keys()),
         getProperties: () => Object.fromEntries(properties.entries())
       })
     },

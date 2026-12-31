@@ -2660,6 +2660,324 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(String(menuRes.message)).toContain('dikarantina: 2');
     expect(String(menuRes.message)).toContain('overflow perlu ditinjau');
   });
+
+  it('22. Fault-Injection Teliti Commit 4c6ff1ed (PHOTO-QUEUE-03..05, Requeue Overflow, Revisi Foto, & Paritas Audit Chunk)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petugasToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const activePeriode = 'Desember 2026';
+    const props = env.ctx.PropertiesService.getScriptProperties();
+    const shAudit = env.ss.getSheetByName('AUDIT_LOG')!;
+    const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+    const origGetUi = env.ctx.SpreadsheetApp.getUi;
+
+    const clearPhotoState = () => {
+      for (const k of props.getKeys()) {
+        if (k.startsWith('AIR_PHOTO_CLEANUP_')) props.deleteProperty(k);
+      }
+    };
+    const clearAuditState = () => {
+      for (const k of props.getKeys()) {
+        if (k.startsWith('AIR_AUDIT_RETRY_')) props.deleteProperty(k);
+      }
+    };
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-03: Index rusak JSON -> terdeteksi, chunk yatim dipulihkan, enqueue tidak menimpa index rusak
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    const orphanRef = 'https://drive.google.com/file/d/ORPHAN_CHUNK_PHOTO_1/view';
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', '{corrupt-index-json');
+    props.setProperty('AIR_PHOTO_CLEANUP_C_ORPHAN_1', JSON.stringify([
+      { fotoRef: orphanRef, customerId: 'ORP1', source: 'deleteCustomer', error: 'Timeout', attempts: 0 }
+    ]));
+
+    // Enqueue baru saat index rusak TIDAK boleh menimpa index rusak dan mengalihkan ke overflow
+    const newWhileCorruptRef = 'https://drive.google.com/file/d/NEW_WHILE_INDEX_BAD/view';
+    expect(env.ctx.enqueueFailedPhotoCleanup_(newWhileCorruptRef, 'ORP2', 'resetMeter', 'Drive err')).toBe(false);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_INDEX')).toBe('{corrupt-index-json');
+    const ovIdxBad = env.ctx.readPhotoCleanupOverflow_(props);
+    expect(ovIdxBad.reason).toBe('INDEX_CORRUPT');
+    expect(ovIdxBad.lastFotoRef).toBe(newWhileCorruptRef);
+
+    // Worker memulihkan chunk yatim, mengkarantina index rusak, dan TIDAK melaporkan bersih/sukses penuh
+    const deletedOrphan: string[] = [];
+    env.ctx.hapusFotoMeterDrive_ = (u: string) => {
+      deletedOrphan.push(String(u));
+      return { ok: true, fileId: 'ORPHAN_CHUNK_PHOTO_1', error: '' };
+    };
+    const resIdxBad = env.ctx.prosesAntreanFotoGagalHapus();
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(resIdxBad.success).toBe(false);
+    expect(resIdxBad.partialSuccess).toBe(true);
+    expect(resIdxBad.deletedCount).toBe(1);
+    expect(deletedOrphan).toEqual([orphanRef]);
+    expect(resIdxBad.corruptChunkCount).toBe(1);
+    expect(resIdxBad.quarantinedCount).toBe(1);
+    expect(env.ctx.readPhotoCleanupQuarantine_(props)[0].reason).toBe('CORRUPT_INDEX_JSON');
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_INDEX')).toBeNull();
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-04: Key chunk terdaftar di index tetapi hilang -> error terlihat & bukan antrean bersih
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    const realRef = 'https://drive.google.com/file/d/REAL_CHUNK_PHOTO_4/view';
+    props.setProperty('AIR_PHOTO_CLEANUP_C_REAL_4', JSON.stringify([
+      { fotoRef: realRef, customerId: 'MISS1', source: 'deleteCustomer', error: 'Timeout', attempts: 0 }
+    ]));
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', JSON.stringify([
+      'AIR_PHOTO_CLEANUP_C_REAL_4',
+      'AIR_PHOTO_CLEANUP_C_MISSING_4'
+    ]));
+    let lastAlertTitle = '';
+    let lastAlertBody = '';
+    env.ctx.SpreadsheetApp.getUi = () => ({
+      ButtonSet: { OK: 'OK' },
+      alert: (title: string, body: string) => {
+        lastAlertTitle = title;
+        lastAlertBody = body;
+        return 'OK';
+      }
+    });
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: true, fileId: 'REAL_CHUNK_PHOTO_4', error: '' });
+    env.ctx.dialogProsesAntreanFotoGagalHapus();
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    env.ctx.SpreadsheetApp.getUi = origGetUi;
+
+    expect(lastAlertTitle).not.toContain('Antrean Foto Bersih');
+    expect(lastAlertBody).toContain('chunk/index bermasalah: 1');
+    const qMissing = env.ctx.readPhotoCleanupQuarantine_(props);
+    expect(qMissing.some((item: any) => item.reason === 'MISSING_CHUNK_KEY')).toBe(true);
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-05a: Karantina penuh -> rawPreview & sourceKey ikut tersimpan ke overflow
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    const fillerEntries = Array.from({ length: 22 }, (_, i) => ({
+      rawItem: 'X'.repeat(250) + '_' + i,
+      reason: 'FILLER',
+      quarantinedAt: '2026-12-31 00:00:00'
+    }));
+    props.setProperty('AIR_PHOTO_CLEANUP_QUARANTINE', JSON.stringify(fillerEntries));
+    props.setProperty('AIR_PHOTO_CLEANUP_C_BAD_OVF', '{broken-chunk-payload-abc');
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', JSON.stringify(['AIR_PHOTO_CLEANUP_C_BAD_OVF']));
+
+    const resQuarFull = env.ctx.processFailedPhotoCleanupQueue_(10);
+    expect(resQuarFull.corruptChunkCount).toBe(1);
+    expect(resQuarFull.unsecuredCorruptCount).toBe(0);
+    const ovQuarFull = env.ctx.readPhotoCleanupOverflow_(props);
+    expect(ovQuarFull).toBeTruthy();
+    expect(ovQuarFull.reason).toBe('QUARANTINE_FULL');
+    expect(ovQuarFull.refs.some((r: any) => r.sourceKey === 'AIR_PHOTO_CLEANUP_C_BAD_OVF' && String(r.rawPreview).includes('broken-chunk-payload-abc'))).toBe(true);
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-05b: Karantina & overflow SAMA-SAMA gagal -> chunk rusak TIDAK dihapus & tetap di index
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    const validKeepRef = 'https://drive.google.com/file/d/VALID_WITH_UNSECURED/view';
+    props.setProperty('AIR_PHOTO_CLEANUP_C_VALID_5B', JSON.stringify([
+      { fotoRef: validKeepRef, customerId: 'KEEP1', source: 'resetMeter', error: 'Err', attempts: 0 }
+    ]));
+    props.setProperty('AIR_PHOTO_CLEANUP_C_CORRUPT_5B', '{unsecured-corrupt-raw-5b');
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', JSON.stringify([
+      'AIR_PHOTO_CLEANUP_C_VALID_5B',
+      'AIR_PHOTO_CLEANUP_C_CORRUPT_5B'
+    ]));
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k === 'AIR_PHOTO_CLEANUP_QUARANTINE' || k === 'AIR_PHOTO_CLEANUP_OVERFLOW') {
+            throw new Error('Quota dead-letter penuh');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: true, fileId: 'VALID_WITH_UNSECURED', error: '' });
+    const resUnsecured = env.ctx.processFailedPhotoCleanupQueue_(10);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(resUnsecured.deletedCount).toBe(1);
+    expect(resUnsecured.corruptChunkCount).toBe(1);
+    expect(resUnsecured.unsecuredCorruptCount).toBe(1);
+    // Chunk rusak & entri index-nya TIDAK BOLEH hilang!
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_C_CORRUPT_5B')).toBe('{unsecured-corrupt-raw-5b');
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_C_VALID_5B')).toBeNull();
+    const keptIdx = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_INDEX') || '[]'));
+    expect(keptIdx).toEqual(['AIR_PHOTO_CLEANUP_C_CORRUPT_5B']);
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-05c: Index rusak & karantina/overflow gagal -> STOP tanpa menghapus apa pun
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', '{corrupt-held-index');
+    props.setProperty('AIR_PHOTO_CLEANUP_C_HELD_5C', JSON.stringify([
+      { fotoRef: 'https://drive.google.com/file/d/HELD_5C/view', customerId: 'H5C', source: 'deleteCustomer', error: 'Err', attempts: 0 }
+    ]));
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k === 'AIR_PHOTO_CLEANUP_QUARANTINE' || k === 'AIR_PHOTO_CLEANUP_OVERFLOW') {
+            throw new Error('Dead-letter mati');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    const resIndexHeld = env.ctx.processFailedPhotoCleanupQueue_(10);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    expect(resIndexHeld.deletedCount).toBe(0);
+    expect(resIndexHeld.unsecuredCorruptCount).toBe(1);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_INDEX')).toBe('{corrupt-held-index');
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_C_HELD_5C')).not.toBeNull();
+
+    // ------------------------------------------------------------------
+    // Requeue Overflow tanpa duplikasi saat gagal & tanpa menghapus corrupt dead-letter
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    const rqRetryRef = 'https://drive.google.com/file/d/RETRYABLE_OVERFLOW_1/view';
+    props.setProperty('AIR_PHOTO_CLEANUP_OVERFLOW', JSON.stringify({
+      count: 2,
+      truncatedCount: 0,
+      reason: 'STORAGE_ERROR',
+      lastFotoRef: rqRetryRef,
+      refs: [
+        { fotoRef: rqRetryRef, customerId: 'RQ1', source: 'deleteCustomer', error: 'Quota', ts: '2026-12-31 01:00:00' },
+        { fotoRef: '', sourceKey: 'AIR_PHOTO_CLEANUP_C_DEAD', rawPreview: '{dead', error: 'CORRUPT_CHUNK_JSON', ts: '2026-12-31 01:00:00' }
+      ]
+    }));
+    // Jika index rusak, requeue gagal tanpa menggandakan entry overflow / menaikkan count
+    props.setProperty('AIR_PHOTO_CLEANUP_INDEX', '{bad-idx');
+    const rqFail = env.ctx.requeuePhotoCleanupOverflow_(10);
+    expect(rqFail.requeuedCount).toBe(0);
+    expect(rqFail.failedCount).toBe(1);
+    expect(rqFail.skippedNonRetryable).toBe(1);
+    const ovAfterRqFail = env.ctx.readPhotoCleanupOverflow_(props);
+    expect(ovAfterRqFail.count).toBe(2);
+    expect(ovAfterRqFail.refs.length).toBe(2);
+
+    // Setelah index pulih, requeue memindahkan item retryable & menyimpan dead-letter corrupt
+    props.deleteProperty('AIR_PHOTO_CLEANUP_INDEX');
+    const rqOk = env.ctx.requeuePhotoCleanupOverflow_(10);
+    expect(rqOk.requeuedCount).toBe(1);
+    expect(rqOk.skippedNonRetryable).toBe(1);
+    expect(rqOk.remainingOverflowCount).toBe(1);
+    expect(env.ctx.readPhotoCleanupQueue_(props).some((it: any) => it.fotoRef === rqRetryRef)).toBe(true);
+    expect(env.ctx.readPhotoCleanupOverflow_(props).refs.length).toBe(1);
+    expect(env.ctx.readPhotoCleanupOverflow_(props).refs[0].sourceKey).toBe('AIR_PHOTO_CLEANUP_C_DEAD');
+
+    // Dialog menampilkan jumlah overflow, truncatedCount, dan sampel refs
+    props.setProperty('AIR_PHOTO_CLEANUP_OVERFLOW', JSON.stringify({
+      count: 5,
+      truncatedCount: 3,
+      reason: 'QUEUE_FULL',
+      lastFotoRef: rqRetryRef,
+      refs: [
+        { fotoRef: 'https://drive.google.com/file/d/SAMPLE_A/view', error: 'Full' },
+        { fotoRef: '', sourceKey: 'AIR_PHOTO_CLEANUP_C_DEAD', error: 'CORRUPT_CHUNK_JSON' }
+      ]
+    }));
+    env.ctx.SpreadsheetApp.getUi = () => ({
+      ButtonSet: { OK: 'OK' },
+      alert: (title: string, body: string) => {
+        lastAlertTitle = title;
+        lastAlertBody = body;
+        return 'OK';
+      }
+    });
+    env.ctx.dialogProsesAntreanFotoGagalHapus();
+    env.ctx.SpreadsheetApp.getUi = origGetUi;
+    expect(lastAlertTitle).not.toContain('Antrean Foto Bersih');
+    expect(lastAlertBody).toContain('terpangkas 3');
+    expect(lastAlertBody).toContain('SAMPLE_A');
+    expect(lastAlertBody).toContain('AIR_PHOTO_CLEANUP_C_DEAD');
+
+    // ------------------------------------------------------------------
+    // revisiMeterPelanggan: cek { ok: false } & enqueue gagal -> photoDeleteWarning & photoQueueError jujur
+    // ------------------------------------------------------------------
+    clearPhotoState();
+    expect(env.invokePost('addCustomer', { id: 'RVF1', nama: 'Warga Revisi Foto', meterAwal: 5, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('saveMeter', { id: 'RVF1', meterKini: 10, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-RVF1-1' }, petugasToken).success).toBe(true);
+
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: false, fileId: 'OLD_RVF1', error: 'Drive timeout revisi' });
+    const revPhotoQueued = env.invokePost('reviseMeter', {
+      id: 'RVF1',
+      meterKiniBaru: 12,
+      expectedMeterKini: 10,
+      periode: activePeriode,
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'REV-RVF1-1',
+      alasan: 'Revisi dengan ganti foto dan hapus foto lama gagal'
+    }, adminToken);
+    expect(revPhotoQueued.success).toBe(true);
+    expect(String(revPhotoQueued.photoDeleteWarning)).toContain('telah masuk antrean pembersihan');
+    expect(revPhotoQueued.photoQueueError).toBeUndefined();
+    expect(env.ctx.readPhotoCleanupQueue_(props).some((it: any) => it.source === 'reviseMeter' && it.customerId === 'RVF1')).toBe(true);
+
+    // Enqueue juga gagal saat revisi berikutnya -> photoQueueError: true & warning jujur
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k.startsWith('AIR_PHOTO_CLEANUP_C_') || k === 'AIR_PHOTO_CLEANUP_INDEX') {
+            throw new Error('Quota revisi penuh');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    const revPhotoQFail = env.invokePost('reviseMeter', {
+      id: 'RVF1',
+      meterKiniBaru: 14,
+      expectedMeterKini: 12,
+      periode: activePeriode,
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'REV-RVF1-2',
+      alasan: 'Revisi kedua saat antrean foto gagal ditulis'
+    }, adminToken);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(revPhotoQFail.success).toBe(true);
+    expect(revPhotoQFail.photoQueueError).toBe(true);
+    expect(String(revPhotoQFail.photoDeleteWarning)).toContain('gagal masuk antrean pembersihan');
+    expect(String(revPhotoQFail.photoDeleteWarning)).not.toContain('telah masuk antrean');
+
+    // ------------------------------------------------------------------
+    // Paritas AUDIT_RETRY: index rusak + orphan recovery + enqueue tidak menimpa index rusak
+    // ------------------------------------------------------------------
+    clearAuditState();
+    props.setProperty('AIR_AUDIT_RETRY_INDEX', '{audit-corrupt-idx');
+    props.setProperty('AIR_AUDIT_RETRY_C_ORPHAN_A1', JSON.stringify([{
+      ts: '2026-12-31 01:05:00',
+      requestId: 'REQ-AUDIT-ORPHAN-1',
+      username: 'admin',
+      role: 'admin',
+      aksi: 'updateSettings',
+      entityType: 'SETTINGS',
+      entityId: 'ORPHAN-AUD-1',
+      sebelum: '',
+      sesudah: '',
+      alasan: 'Uji recovery orphan chunk audit',
+      meta: ''
+    }]));
+    expect(env.ctx.enqueueFailedAuditLog_({ requestId: 'REQ-AUDIT-BLOCKED', aksi: 'updateCustomer' }, '2026-12-31 01:06:00')).toBe(false);
+    expect(props.getProperty('AIR_AUDIT_RETRY_INDEX')).toBe('{audit-corrupt-idx');
+    const flushedOrphanCount = env.ctx.flushPendingAuditLogs_(shAudit);
+    expect(flushedOrphanCount).toBe(1);
+    expect(props.getProperty('AIR_AUDIT_RETRY_INDEX')).toBeNull();
+    expect(props.getProperty('AIR_AUDIT_RETRY_C_ORPHAN_A1')).toBeNull();
+    const auditOv = JSON.parse(String(props.getProperty('AIR_AUDIT_RETRY_OVERFLOW') || '{}'));
+    expect(auditOv.corruptRefs.some((r: any) => r.sourceKey === 'AIR_AUDIT_RETRY_INDEX' && String(r.rawPreview).includes('audit-corrupt-idx'))).toBe(true);
+    const allAuditReqIds = shAudit.getDataRange().getValues().slice(1).map((r: any[]) => String(r[1]).replace(/^'/, ''));
+    expect(allAuditReqIds).toContain('REQ-AUDIT-ORPHAN-1');
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

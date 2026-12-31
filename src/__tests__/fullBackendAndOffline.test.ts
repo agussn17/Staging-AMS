@@ -3058,6 +3058,174 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(statusIssues.find((x: any) => x.idPelanggan === 'S003')).toMatchObject({ recorded: 'LUNAS', expected: 'BELUM LUNAS' });
     expect(statusIssues.find((x: any) => x.idPelanggan === 'S004')).toMatchObject({ recorded: 'BELUM INPUT', expected: 'BELUM LUNAS' });
   });
+
+  it('24. Tindak Lanjut Audit 7a0191c (F-01 tarif=0 sync, F-02 seqlock getAllData, F-03 revokasi sesi otoritatif, F-04 cap PBKDF2, F-05 proteksi sheet)', () => {
+    // F-01: syncAllData mode append-missing mempertahankan tarif eksplisit 0
+    const envF1 = createBootstrappedEnv();
+    const { token: adminF1 } = envF1.loginAs('admin', 'AdminPass#123');
+    const syncZeroRes = envF1.invokePost('syncAllData', {
+      mode: 'append-missing',
+      settings: { periodeAktif: 'Desember 2026', tarifDefault: 19000 },
+      customers: [{ id: 'T001', nama: 'Gratis Tarif Nol', meterAwal: 10, tunggakan: 0, status: 'LUNAS' }],
+      meterRecords: [{
+        id: 'T001',
+        nama: 'Gratis Tarif Nol',
+        meterLalu: 10,
+        meterKini: 15,
+        pemakaian: 5,
+        tarif: 0,
+        biayaAir: 0,
+        tunggakanLalu: 0,
+        totalTagihan: 0,
+        terbayar: 0,
+        sisaTagihan: 0,
+        status: 'LUNAS',
+        isRecorded: true
+      }],
+      transactions: []
+    }, adminF1);
+    expect(syncZeroRes.success).toBe(true);
+    const shInF1 = envF1.ss.getSheetByName('INPUT METER')!;
+    const f1Row = shInF1.getDataRange().getValues().find((r: any[]) => String(r[0]).trim() === 'T001');
+    expect(f1Row).toBeTruthy();
+    expect(Number(f1Row[5])).toBe(0); // Kolom F tetap 0, bukan defaultTarif 19000
+    expect(Number(f1Row[6])).toBe(0); // Biaya air tetap 0
+    expect(Number(f1Row[8])).toBe(0); // Total tagihan tetap 0
+
+    // F-02: Interleaving getAllData di tengah mutasi multi-sheet terdeteksi oleh seqlock dan tidak di-cache
+    const envF2 = createBootstrappedEnv();
+    const { token: adminF2 } = envF2.loginAs('admin', 'AdminPass#123');
+    expect(envF2.invokePost('addCustomer', { id: 'R001', nama: 'Warga Seqlock', meterAwal: 10, tunggakan: 100000 }, adminF2).success).toBe(true);
+    const shRiwF2 = envF2.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
+    const cacheF2 = envF2.ctx.CacheService.getScriptCache();
+    const origAppendF2 = shRiwF2.appendRow.bind(shRiwF2);
+    let midReadRes: any = null;
+    let midSeqState: any = null;
+    shRiwF2.appendRow = (row: any[]) => {
+      const ret = origAppendF2(row);
+      if (!midReadRes) {
+        midSeqState = envF2.ctx.getDataWriteSeqState_();
+        midReadRes = envF2.invokePost('getAllData', {}, adminF2);
+      }
+      return ret;
+    };
+    const payF2 = envF2.invokePost('processPayment', {
+      noTransaksi: 'TRX-SEQ-0001',
+      idPelanggan: 'R001',
+      jumlahBayar: 40000,
+      metode: 'Tunai'
+    }, adminF2);
+    shRiwF2.appendRow = origAppendF2;
+    expect(payF2.success).toBe(true);
+    expect(midSeqState.inProgress).toBe(true);
+    expect(midSeqState.seq % 2).toBe(1);
+    expect(midReadRes.snapshotUnstable).toBe(true);
+    const verAfterF2 = envF2.ctx.getDataVersion_();
+    expect(envF2.ctx.getDataWriteSeqState_().inProgress).toBe(false);
+    expect(envF2.ctx.getDataWriteSeqState_().seq % 2).toBe(0);
+    // Pastikan snapshot campuran saat mutasi tidak disimpan ke cache versi sebelumnya
+    const prevCacheKey = envF2.ctx.getAllDataCacheKey_('', false, Math.max(0, verAfterF2 - 1));
+    expect(cacheF2.get(prevCacheKey)).toBeNull();
+    const postReadF2 = envF2.invokePost('getAllData', {}, adminF2);
+    expect(postReadF2.snapshotUnstable).toBeUndefined();
+    const r001After = postReadF2.customers.find((c: any) => c.id === 'R001');
+    expect(r001After.tunggakan).toBe(60000);
+
+    // F-03a: cache.remove gagal saat logout sementara ScriptProperties.deleteProperty berhasil -> token TETAP langsung ditolak
+    const envF3 = createBootstrappedEnv();
+    const { token: adminF3 } = envF3.loginAs('admin', 'AdminPass#123');
+    const { token: petF3 } = envF3.loginAs('petugas1', 'PetugasPass#123');
+    const origGetCacheF3 = envF3.ctx.CacheService.getScriptCache;
+    envF3.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCacheF3();
+      return {
+        ...base,
+        remove: () => { throw new Error('Simulasi cache.remove gagal'); }
+      };
+    };
+    const logoutCacheErrRes = envF3.invokePost('logout', {}, petF3);
+    expect(logoutCacheErrRes.success).toBe(true);
+    expect(logoutCacheErrRes.cacheWarning).toBe(true);
+    expect(logoutCacheErrRes.revocationErrors).toContain('cache-remove');
+    // Permintaan berikutnya memakai token yang sama wajib ditolak walau entri cache lama masih hidup
+    const afterLogoutRes = envF3.invokePost('getAllData', {}, petF3);
+    expect(afterLogoutRes.success).toBe(false);
+    expect(afterLogoutRes.authRequired).toBe(true);
+    envF3.ctx.CacheService.getScriptCache = origGetCacheF3;
+
+    // F-03b: ScriptProperties.deleteProperty gagal saat logout -> jujur gagal (LOGOUT_REVOCATION_FAILED)
+    const { token: petF3b } = envF3.loginAs('petugas1', 'PetugasPass#123');
+    const origGetPropsF3 = envF3.ctx.PropertiesService.getScriptProperties;
+    envF3.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetPropsF3();
+      return {
+        ...base,
+        deleteProperty: () => { throw new Error('Simulasi deleteProperty gagal'); }
+      };
+    };
+    const logoutPropErrRes = envF3.invokePost('logout', {}, petF3b);
+    envF3.ctx.PropertiesService.getScriptProperties = origGetPropsF3;
+    expect(logoutPropErrRes.success).toBe(false);
+    expect(logoutPropErrRes.code).toBe('LOGOUT_REVOCATION_FAILED');
+    expect(logoutPropErrRes.retryable).toBe(true);
+
+    // F-03c: authVersion gagal naik bersamaan dengan kegagalan pembersihan pada forceLogoutUser & updateUser
+    envF3.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetPropsF3();
+      return {
+        ...base,
+        setProperty: () => { throw new Error('Simulasi setProperty authVersion gagal'); }
+      };
+    };
+    envF3.ctx.CacheService.getScriptCache = () => {
+      const base = origGetCacheF3();
+      return {
+        ...base,
+        remove: () => { throw new Error('Simulasi cache.remove gagal'); }
+      };
+    };
+    const forceFailRes = envF3.invokePost('forceLogoutUser', { username: 'petugas1' }, adminF3);
+    expect(forceFailRes.success).toBe(false);
+    expect(forceFailRes.code).toBe('SESSION_REVOCATION_FAILED');
+    expect(forceFailRes.retryable).toBe(true);
+    const updateWarnRes = envF3.invokePost('updateUser', { username: 'petugas1', role: 'pencatat' }, adminF3);
+    envF3.ctx.PropertiesService.getScriptProperties = origGetPropsF3;
+    envF3.ctx.CacheService.getScriptCache = origGetCacheF3;
+    expect(updateWarnRes.success).toBe(true);
+    expect(updateWarnRes.sessionRevocationFailed).toBe(true);
+    expect(updateWarnRes.sessionRevocationWarning).toBeTruthy();
+
+    // F-04: Parser PBKDF2 menerima iterasi di atas 50.000 hingga 600.000 dan menolak > 600.000
+    expect(envF1.ctx.PASSWORD_HASH_MAX_ACCEPTED_ITERATIONS).toBe(600000);
+    const fakeOverLimit = 'pbkdf2_rfc2898_sha256$600001$0123456789abcdef0123456789abcdef$' + 'a'.repeat(64);
+    expect(envF1.ctx.verifyPasswordGas('Password#123', fakeOverLimit)).toBe(false);
+    const saltF4 = '0123456789abcdef0123456789abcdef';
+    const hash50001 = envF1.ctx.hashPasswordSaltedGas_('BenchPass#123', saltF4, 50001);
+    expect(envF1.ctx.verifyPasswordGas('BenchPass#123', hash50001)).toBe(true);
+    expect(envF1.ctx.verifyPasswordGas('SalahPass#123', hash50001)).toBe(false);
+
+    // F-05: applyRestrictedSheetProtection_ memanggil restriksi editor bila tersedia (fallback ke warningOnly bila tidak)
+    let restrictedCalled = false;
+    let domainEditCleared = false;
+    const fakeProt = {
+      addEditor: () => { restrictedCalled = true; },
+      removeEditors: () => {},
+      getEditors: () => [{ email: 'other@example.com' }],
+      canDomainEdit: () => true,
+      setDomainEdit: (v: boolean) => { if (!v) domainEditCleared = true; },
+      setWarningOnly: () => {}
+    };
+    const fakeSheetProt = {
+      getProtections: () => [],
+      protect: () => fakeProt
+    };
+    const origSession = envF1.ctx.Session;
+    envF1.ctx.Session = { getEffectiveUser: () => ({ email: 'owner@example.com' }) };
+    expect(envF1.ctx.applyRestrictedSheetProtection_(fakeSheetProt)).toBe(true);
+    envF1.ctx.Session = origSession;
+    expect(restrictedCalled).toBe(true);
+    expect(domainEditCleared).toBe(true);
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

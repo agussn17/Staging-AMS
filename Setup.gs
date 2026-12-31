@@ -672,11 +672,7 @@ function setupSheetUsers(ss, forceReset) {
   sheet.setColumnWidth(5, 220);
   sheet.setColumnWidth(6, 180);
 
-  try {
-    if (sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
-      sheet.protect().setWarningOnly(true);
-    }
-  } catch (errProtectUsers) {}
+  applyRestrictedSheetProtection_(sheet);
 }
 
 // -------------------------------------------------------------
@@ -733,11 +729,7 @@ function setupSheetAuditLog(ss, forceReset) {
   sheet.setColumnWidth(10, 240);
   sheet.setColumnWidth(11, 220);
 
-  try {
-    if (sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length === 0) {
-      sheet.protect().setWarningOnly(true);
-    }
-  } catch (errProtectAudit) {}
+  applyRestrictedSheetProtection_(sheet);
 }
 
 // -------------------------------------------------------------
@@ -799,7 +791,43 @@ function setupSheetPengajuanRevisi(ss, forceReset) {
   sheet.setColumnWidth(14, 150);
   sheet.setColumnWidth(15, 165);
   sheet.setColumnWidth(16, 220);
-  applyWarningOnlyProtection_(sheet);
+  applyRestrictedSheetProtection_(sheet);
+}
+
+function applyRestrictedSheetProtection_(sheet) {
+  if (!sheet || typeof sheet.getProtections !== "function" || typeof sheet.protect !== "function") return false;
+  try {
+    if (sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length > 0) return false;
+    var protection = sheet.protect();
+    if (
+      typeof Session !== "undefined" &&
+      typeof Session.getEffectiveUser === "function" &&
+      typeof protection.addEditor === "function" &&
+      typeof protection.removeEditors === "function" &&
+      typeof protection.getEditors === "function"
+    ) {
+      try {
+        var me = Session.getEffectiveUser();
+        protection.addEditor(me);
+        protection.removeEditors(protection.getEditors());
+        if (typeof protection.canDomainEdit === "function" && typeof protection.setDomainEdit === "function" && protection.canDomainEdit()) {
+          protection.setDomainEdit(false);
+        }
+        return true;
+      } catch (errRestrict) {
+        if (typeof protection.setWarningOnly === "function") {
+          protection.setWarningOnly(true);
+          return true;
+        }
+        return false;
+      }
+    }
+    if (typeof protection.setWarningOnly === "function") {
+      protection.setWarningOnly(true);
+      return true;
+    }
+  } catch (errProtect) {}
+  return false;
 }
 
 function applyWarningOnlyProtection_(sheet) {

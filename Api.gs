@@ -249,18 +249,65 @@ function doPost(e) {
     var requestId = Utilities.getUuid();
     var mutationStarted = false;
 
+    var writeActions = [
+      "addCustomer",
+      "updateCustomer",
+      "deleteCustomer",
+      "saveMeter",
+      "reviseMeter",
+      "resetMeter",
+      "processPayment",
+      "revisePayment",
+      "cancelPayment",
+      "reconcileCash",
+      "updateSettings",
+      "rolloverPeriod",
+      "syncAllData",
+      "syncDatabase",
+      "resetAllData",
+      "submitRevisionRequest",
+      "approveRevisionRequest",
+      "rejectRevisionRequest"
+    ];
+    var mutationSeqToken = -1;
+    if (writeActions.indexOf(action) !== -1) {
+      mutationSeqToken = beginDataMutation_();
+    }
+
     if (action === "logout") {
       var logoutSession = getSessionByToken(token);
       activeSession = logoutSession;
+      var logoutRevokeRes = { ok: true, errors: [] };
       try {
         if (logoutSession && logoutSession.username) {
           setUserOffline(logoutSession.username);
           clearUserActivityCache_(logoutSession.username);
         }
       } finally {
-        revokeSessionToken(token);
+        logoutRevokeRes = revokeSessionToken(token);
       }
-      res = { success: true, status: "success", message: "Logout berhasil." };
+      var hasPropsRevokeErr = logoutRevokeRes && Array.isArray(logoutRevokeRes.errors) &&
+        logoutRevokeRes.errors.indexOf("props-delete") !== -1;
+      if (hasPropsRevokeErr) {
+        res = {
+          success: false,
+          status: "error",
+          retryable: true,
+          code: "LOGOUT_REVOCATION_FAILED",
+          revocationErrors: logoutRevokeRes.errors,
+          message: "Logout gagal memastikan pencabutan sesi di server. Silakan coba lagi."
+        };
+      } else if (logoutRevokeRes && !logoutRevokeRes.ok) {
+        res = {
+          success: true,
+          status: "success",
+          cacheWarning: true,
+          revocationErrors: logoutRevokeRes.errors,
+          message: "Logout berhasil; pembersihan cache sesi tertunda."
+        };
+      } else {
+        res = { success: true, status: "success", message: "Logout berhasil." };
+      }
     } else if (action === "changeOwnPassword") {
       var authChangePw = requireAuth(token);
       activeSession = authChangePw.ok ? authChangePw.session : null;
@@ -549,26 +596,6 @@ function doPost(e) {
       res = { success: false, status: "error", message: "Action POST tidak valid: " + action };
     }
 
-    var writeActions = [
-      "addCustomer",
-      "updateCustomer",
-      "deleteCustomer",
-      "saveMeter",
-      "reviseMeter",
-      "resetMeter",
-      "processPayment",
-      "revisePayment",
-      "cancelPayment",
-      "reconcileCash",
-      "updateSettings",
-      "rolloverPeriod",
-      "syncAllData",
-      "syncDatabase",
-      "resetAllData",
-      "submitRevisionRequest",
-      "approveRevisionRequest",
-      "rejectRevisionRequest"
-    ];
     var auditActions = writeActions.concat([
       "addUser",
       "updateUser",
@@ -631,6 +658,10 @@ function doPost(e) {
 
     // Lepaskan LockService sebelum mengunggah foto ke Google Drive agar tidak menahan transaksi petugas lain.
     if (pendingPhotoUpload) {
+      if (mutationSeqToken >= 0) {
+        endDataMutation_(mutationSeqToken);
+        mutationSeqToken = -1;
+      }
       if (lockHeld) {
         lock.releaseLock();
         lockHeld = false;
@@ -665,9 +696,11 @@ function doPost(e) {
       };
       if (uploadedFotoUrl) {
         var photoLockAcquired = false;
+        var deferredSeqToken = -1;
         try {
           photoLockAcquired = lock.tryLock(10000);
           if (photoLockAcquired) {
+            deferredSeqToken = beginDataMutation_();
             var attachRes = simpanLinkFotoMeterDeferred_(
               pendingPhotoUpload.idPelanggan,
               pendingPhotoUpload.targetRow,
@@ -697,6 +730,7 @@ function doPost(e) {
           hapusFotoMeterDrive_(uploadedFotoUrl);
           res.photoWarning = "Data meter tersimpan, tetapi gagal menempelkan link foto ke sheet.";
         } finally {
+          if (deferredSeqToken >= 0) endDataMutation_(deferredSeqToken);
           if (photoLockAcquired) lock.releaseLock();
         }
       } else {
@@ -721,6 +755,10 @@ function doPost(e) {
       message: "Terjadi kesalahan internal pada server."
     })).setMimeType(ContentService.MimeType.JSON);
   } finally {
+    if (mutationSeqToken >= 0) {
+      endDataMutation_(mutationSeqToken);
+      mutationSeqToken = -1;
+    }
     if (lockHeld) lock.releaseLock();
   }
 }
@@ -1058,7 +1096,10 @@ function touchUserActivity(username, forceWrite) {
 
 var LEGACY_PASSWORD_HASH_PREFIX = "pbkdf2_sha256$";
 var PASSWORD_HASH_PREFIX = "pbkdf2_rfc2898_sha256$";
+// Tetap 3000 iterasi sampai waktu eksekusi PBKDF2 dibenchmark di Google Apps Script produksi;
+// parser verifyPasswordGas menerima hingga 600000 agar siap untuk migrasi hash lebih kuat.
 var PASSWORD_HASH_ITERATIONS = 3000;
+var PASSWORD_HASH_MAX_ACCEPTED_ITERATIONS = 600000;
 var SESSION_KEY_PREFIX = "AIR_SES_";
 
 function bytesToHexLower_(bytes) {
@@ -1179,7 +1220,7 @@ function verifyPasswordGas(inputPassword, storedCellValue) {
     var rfcIter = Number(rfcParts[1]);
     var rfcSaltHex = rfcParts[2];
     var rfcExpectedHex = rfcParts[3];
-    if (!isFinite(rfcIter) || rfcIter < 1 || rfcIter > 50000 || Math.floor(rfcIter) !== rfcIter) {
+    if (!isFinite(rfcIter) || rfcIter < 1 || rfcIter > PASSWORD_HASH_MAX_ACCEPTED_ITERATIONS || Math.floor(rfcIter) !== rfcIter) {
       return false;
     }
     if (!/^[0-9a-f]{16,}$/i.test(rfcSaltHex) || rfcSaltHex.length % 2 !== 0 || !/^[0-9a-f]{64}$/i.test(rfcExpectedHex)) {
@@ -1197,7 +1238,7 @@ function verifyPasswordGas(inputPassword, storedCellValue) {
       iter = Number(parts[1]);
       saltHex = parts[2];
       expectedHex = parts[3];
-      if (!isFinite(iter) || iter < 1 || iter > 50000 || Math.floor(iter) !== iter) {
+      if (!isFinite(iter) || iter < 1 || iter > PASSWORD_HASH_MAX_ACCEPTED_ITERATIONS || Math.floor(iter) !== iter) {
         return false;
       }
       if (!/^[0-9a-f]{16,}$/i.test(saltHex) || !/^[0-9a-f]{64}$/i.test(expectedHex)) {
@@ -1482,7 +1523,7 @@ function loginUserApi(usernameInput, passwordInput) {
         cache.remove(failKey);
       } catch (eClearFail) {}
 
-      // Otomatis tingkatkan password lama (plaintext / sha256: / PBKDF2 lama) ke format iterasi terbaru saat login berhasil
+      // Otomatis tingkatkan hash lama (sha256: / PBKDF2 lama) ke format iterasi terbaru saat login berhasil
       var storedStr = String(storedPass || "").trim();
       var currentHashPrefix = PASSWORD_HASH_PREFIX + PASSWORD_HASH_ITERATIONS + "$";
       var upgradedHash = (storedStr && storedStr.indexOf(currentHashPrefix) !== 0)
@@ -1831,16 +1872,7 @@ function lookupSessionByToken_(token) {
   var key = getSessionStorageKey_(cleanToken);
   var legacyKey = SESSION_KEY_PREFIX + cleanToken;
 
-  try {
-    var cached = CacheService.getScriptCache().get(key);
-    if (cached) {
-      var parsedCache = JSON.parse(cached);
-      if (parsedCache && parsedCache.expiresAt > Date.now()) {
-        return { session: parsedCache, transient: false };
-      }
-    }
-  } catch (eCacheRead) {}
-
+  // ScriptProperties adalah sumber otoritatif: cache yang gagal dihapus saat logout tidak boleh menghidupkan ulang token.
   try {
     var props = PropertiesService.getScriptProperties();
     var rawSes = props.getProperty(key);
@@ -1856,13 +1888,17 @@ function lookupSessionByToken_(token) {
       try {
         CacheService.getScriptCache().remove(key);
       } catch (errRm) {}
+    } else {
+      try {
+        CacheService.getScriptCache().remove(key);
+      } catch (errRmStale) {}
     }
     if (props.getProperty(legacyKey)) {
       props.deleteProperty(legacyKey);
-      try {
-        CacheService.getScriptCache().remove(legacyKey);
-      } catch (errRmLeg) {}
     }
+    try {
+      CacheService.getScriptCache().remove(legacyKey);
+    } catch (errRmLeg) {}
     return { session: null, transient: false };
   } catch (ePropRead) {
     console.error("Gangguan sementara saat membaca sesi: " + ePropRead);
@@ -2173,8 +2209,14 @@ function revokeSessionsForUsername(username) {
           console.error("Gagal menghapus sesi legacy hash: " + eDelLegHashProp);
         }
         if (cache) {
-          try { cache.remove(legacyKey); } catch (errCache) {}
-          try { cache.remove(legacyHashedKey); } catch (errLegHashCache) {}
+          try { cache.remove(legacyKey); } catch (errCache) {
+            errors.push("cache-del-legacy");
+            console.error("Gagal menghapus sesi legacy dari cache: " + errCache);
+          }
+          try { cache.remove(legacyHashedKey); } catch (errLegHashCache) {
+            errors.push("cache-del-legacy-hash");
+            console.error("Gagal menghapus sesi legacy hash dari cache: " + errLegHashCache);
+          }
         }
       }
     }
@@ -2289,14 +2331,17 @@ function updateUserApi(data, session) {
   SpreadsheetApp.flush();
   clearUserRoleCache_(existingUsername);
 
+  var updateRevokeRes = null;
   if (Boolean(newPassword) || nextRole !== existingRole) {
-    revokeSessionsForUsername(existingUsername);
+    updateRevokeRes = revokeSessionsForUsername(existingUsername);
   }
 
-  return {
+  var updateResp = {
     success: true,
     status: "success",
-    message: "Data pengguna '" + existingUsername + "' berhasil diperbarui.",
+    message: (updateRevokeRes && !updateRevokeRes.ok)
+      ? "Data pengguna '" + existingUsername + "' diperbarui, tetapi pencabutan sesi lama belum tuntas."
+      : "Data pengguna '" + existingUsername + "' berhasil diperbarui.",
     user: {
       id: existingId,
       username: existingUsername,
@@ -2311,6 +2356,14 @@ function updateUserApi(data, session) {
       alasan: String(data.alasan || data.reason || "")
     }
   };
+  if (updateRevokeRes && !updateRevokeRes.ok) {
+    updateResp.sessionRevocationFailed = true;
+    updateResp.revocationErrors = updateRevokeRes.errors;
+    updateResp.sessionRevocationWarning = updateRevokeRes.authVersion < 0
+      ? "authVersion dan pembersihan sesi lama gagal dipastikan. Segera coba Logout Paksa ulang."
+      : "authVersion telah dinaikkan, tetapi sebagian pembersihan cache/properti sesi gagal.";
+  }
+  return updateResp;
 }
 
 function deleteUserApi(data, session) {
@@ -2381,12 +2434,14 @@ function deleteUserApi(data, session) {
   SpreadsheetApp.flush();
   clearUserRoleCache_(targetUsername);
 
-  revokeSessionsForUsername(targetUsername);
+  var deleteRevokeRes = revokeSessionsForUsername(targetUsername);
 
-  return {
+  var deleteResp = {
     success: true,
     status: "success",
-    message: "Pengguna '" + targetUsername + "' berhasil dihapus.",
+    message: (deleteRevokeRes && !deleteRevokeRes.ok)
+      ? "Pengguna '" + targetUsername + "' berhasil dihapus, tetapi pencabutan sesi lama belum tuntas."
+      : "Pengguna '" + targetUsername + "' berhasil dihapus.",
     _audit: {
       entityType: "USER",
       entityId: targetUserId || targetUsername,
@@ -2395,6 +2450,14 @@ function deleteUserApi(data, session) {
       alasan: String(data.alasan || data.reason || "")
     }
   };
+  if (deleteRevokeRes && !deleteRevokeRes.ok) {
+    deleteResp.sessionRevocationFailed = true;
+    deleteResp.revocationErrors = deleteRevokeRes.errors;
+    deleteResp.sessionRevocationWarning = deleteRevokeRes.authVersion < 0
+      ? "authVersion dan pembersihan sesi lama gagal dipastikan."
+      : "authVersion telah dinaikkan, tetapi sebagian pembersihan cache/properti sesi gagal.";
+  }
+  return deleteResp;
 }
 
 function forceLogoutUserApi_(data, actor) {
@@ -2426,16 +2489,28 @@ function forceLogoutUserApi_(data, actor) {
     return { success: false, status: "error", message: "Gunakan tombol Keluar di header untuk logout akun Anda sendiri." };
   }
 
-  revokeSessionsForUsername(foundUsername);
+  var forceRevokeRes = revokeSessionsForUsername(foundUsername);
+  if (forceRevokeRes && !forceRevokeRes.ok && forceRevokeRes.authVersion < 0) {
+    return {
+      success: false,
+      status: "error",
+      retryable: true,
+      code: "SESSION_REVOCATION_FAILED",
+      revocationErrors: forceRevokeRes.errors,
+      message: "Gagal memutus sesi login \"" + foundName + "\" secara tuntas. Coba lagi sesaat."
+    };
+  }
   sheet.getRange(rowIndex, 6).setNumberFormat("@").setValue("Offline");
   clearUserActivityCache_(foundUsername);
   clearUserRoleCache_(foundUsername);
   SpreadsheetApp.flush();
 
-  return {
+  var forceResp = {
     success: true,
     status: "success",
-    message: "Sesi login \"" + foundName + "\" berhasil diputus (Logout Paksa).",
+    message: (forceRevokeRes && !forceRevokeRes.ok)
+      ? "Sesi login \"" + foundName + "\" diputus melalui authVersion, tetapi pembersihan cache/properti sesi belum tuntas."
+      : "Sesi login \"" + foundName + "\" berhasil diputus (Logout Paksa).",
     _audit: {
       entityType: "USER",
       entityId: targetId || foundUsername,
@@ -2444,6 +2519,12 @@ function forceLogoutUserApi_(data, actor) {
       alasan: String(data.alasan || data.reason || "")
     }
   };
+  if (forceRevokeRes && !forceRevokeRes.ok) {
+    forceResp.sessionRevocationFailed = true;
+    forceResp.revocationErrors = forceRevokeRes.errors;
+    forceResp.sessionRevocationWarning = "authVersion telah dinaikkan, tetapi sebagian pembersihan cache/properti sesi gagal.";
+  }
+  return forceResp;
 }
 
 function resetAllDataApi_(data, session) {
@@ -2535,7 +2616,7 @@ function resetAllDataApi_(data, session) {
     };
   }
 
-  // Tingkatkan format password lama (plaintext / sha256: / PBKDF2 lama) di sheet USERS setelah verifikasi berhasil
+  // Tingkatkan format hash lama (sha256: / PBKDF2 lama) di sheet USERS setelah verifikasi berhasil
   var resetHashPrefix = PASSWORD_HASH_PREFIX + PASSWORD_HASH_ITERATIONS + "$";
   if (verifiedRow.storedRaw && verifiedRow.storedRaw.indexOf(resetHashPrefix) !== 0) {
     sheetUsers.getRange(verifiedRow.rowNumber, 3).setNumberFormat("@").setValue(hashPasswordGas(adminPassword));
@@ -2710,10 +2791,12 @@ function changeOwnPasswordApi_(data, session, currentToken) {
   } catch (eClearFail) {}
 
   // Putus seluruh sesi lama (termasuk perangkat lain) lalu terbitkan token sesi baru untuk perangkat ini
-  revokeSessionsForUsername(existingUsername);
-  if (currentToken) {
-    revokeSessionToken(currentToken);
-  }
+  var pwRevokeAllRes = revokeSessionsForUsername(existingUsername);
+  var pwRevokeCurRes = currentToken ? revokeSessionToken(currentToken) : { ok: true, errors: [] };
+  var pwRevokeErrors = []
+    .concat(pwRevokeAllRes && Array.isArray(pwRevokeAllRes.errors) ? pwRevokeAllRes.errors : [])
+    .concat(pwRevokeCurRes && Array.isArray(pwRevokeCurRes.errors) ? pwRevokeCurRes.errors : []);
+  var pwRevokeFailed = pwRevokeErrors.length > 0;
   var nextToken = createSessionToken({
     id: existingId,
     username: existingUsername,
@@ -2721,14 +2804,18 @@ function changeOwnPasswordApi_(data, session, currentToken) {
     namaLengkap: existingNama
   }, true);
 
-  return {
+  var changePwResp = {
     success: true,
     status: "success",
     token: nextToken || "",
     reloginRequired: !nextToken,
-    message: nextToken
-      ? "Password berhasil diperbarui."
-      : "Password berhasil diperbarui. Silakan login kembali.",
+    message: pwRevokeFailed
+      ? (nextToken
+        ? "Password berhasil diperbarui, tetapi pencabutan sebagian sesi lama belum tuntas."
+        : "Password berhasil diperbarui, tetapi pencabutan sebagian sesi lama belum tuntas. Silakan login kembali.")
+      : (nextToken
+        ? "Password berhasil diperbarui."
+        : "Password berhasil diperbarui. Silakan login kembali."),
     _audit: {
       entityType: "USER",
       entityId: existingId || existingUsername,
@@ -2737,6 +2824,14 @@ function changeOwnPasswordApi_(data, session, currentToken) {
       alasan: "Ganti password mandiri"
     }
   };
+  if (pwRevokeFailed) {
+    changePwResp.sessionRevocationFailed = true;
+    changePwResp.revocationErrors = pwRevokeErrors;
+    changePwResp.sessionRevocationWarning = (pwRevokeAllRes && pwRevokeAllRes.authVersion < 0)
+      ? "authVersion dan pembersihan sesi lama gagal dipastikan."
+      : "Sebagian pembersihan cache/properti sesi lama gagal.";
+  }
+  return changePwResp;
 }
 
 // -------------------------------------------------------------
@@ -3440,17 +3535,26 @@ function syncDatabase(payload) {
 }
 
 function buildInputMeterSyncRow_(row, rec, defaultTarif, cleanPeriode, meterStatusMap, existingFotoMap) {
-  var meterLalu = Number(rec.meterLalu) || 0;
-  var meterKiniNum = (rec.meterKini !== undefined && rec.meterKini !== "") ? Number(rec.meterKini) : meterLalu;
-  var pemakaian = rec.pemakaian !== undefined ? Math.max(0, Number(rec.pemakaian) || 0) : Math.max(0, meterKiniNum - meterLalu);
-  var tarif = Number(rec.tarif) || defaultTarif;
-  var biayaAir = rec.biayaAir !== undefined ? Number(rec.biayaAir) : (pemakaian * tarif);
-  var tunggakanLaluNum = Number(rec.tunggakanLalu);
-  var tunggakanLalu = isFinite(tunggakanLaluNum) ? tunggakanLaluNum : 0;
-  var totalTagihan = rec.totalTagihan !== undefined ? Math.max(Number(rec.totalTagihan) || 0, biayaAir + tunggakanLalu) : (biayaAir + tunggakanLalu);
-  var terbayar = Number(rec.terbayar) || 0;
-  var sisaTagihan = rec.sisaTagihan !== undefined
-    ? Math.max(0, Number(rec.sisaTagihan) || 0)
+  var parseSyncFiniteOrFallback_ = function(rawVal, fallbackVal) {
+    if (rawVal === undefined || rawVal === null || typeof rawVal === "boolean") return fallbackVal;
+    if (typeof rawVal === "string" && rawVal.trim() === "") return fallbackVal;
+    var parsedVal = Number(rawVal);
+    return isFinite(parsedVal) ? parsedVal : fallbackVal;
+  };
+  var meterLalu = parseSyncFiniteOrFallback_(rec.meterLalu, 0);
+  var meterKiniNum = parseSyncFiniteOrFallback_(rec.meterKini, meterLalu);
+  var parsedPemakaian = parseSyncFiniteOrFallback_(rec.pemakaian, NaN);
+  var pemakaian = isFinite(parsedPemakaian) ? Math.max(0, parsedPemakaian) : Math.max(0, meterKiniNum - meterLalu);
+  var parsedTarif = parseSyncFiniteOrFallback_(rec.tarif, NaN);
+  var tarif = (isFinite(parsedTarif) && parsedTarif >= 0) ? parsedTarif : defaultTarif;
+  var biayaAir = parseSyncFiniteOrFallback_(rec.biayaAir, pemakaian * tarif);
+  var tunggakanLalu = parseSyncFiniteOrFallback_(rec.tunggakanLalu, 0);
+  var parsedTotalTagihan = parseSyncFiniteOrFallback_(rec.totalTagihan, NaN);
+  var totalTagihan = isFinite(parsedTotalTagihan) ? Math.max(parsedTotalTagihan, biayaAir + tunggakanLalu) : (biayaAir + tunggakanLalu);
+  var terbayar = parseSyncFiniteOrFallback_(rec.terbayar, 0);
+  var parsedSisa = parseSyncFiniteOrFallback_(rec.sisaTagihan, NaN);
+  var sisaTagihan = isFinite(parsedSisa)
+    ? Math.max(0, parsedSisa)
     : (String(rec.status || "").toUpperCase() === "LUNAS" ? 0 : Math.max(0, totalTagihan - terbayar));
 
   var meterKiniCell = (rec.isRecorded || meterKiniNum !== meterLalu) ? meterKiniNum : "";
@@ -5688,6 +5792,65 @@ function ambilTransaksiPerBulan(periodeFilter, session) {
 var ALL_DATA_CACHE_PREFIX = "AIR_ALL_DATA_V3_";
 var ALL_DATA_CACHE_TTL = 60; // Simpan cache selama 60 detik
 
+var DATA_WRITE_SEQ_PROP_KEY = "AIR_DATA_WRITE_SEQ";
+var DATA_WRITE_TS_PROP_KEY = "AIR_DATA_WRITE_TS";
+var DATA_WRITE_STALE_MS = 60000;
+
+function getDataWriteSeqState_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var rawSeq = props.getProperty(DATA_WRITE_SEQ_PROP_KEY);
+    var rawTs = props.getProperty(DATA_WRITE_TS_PROP_KEY);
+    var parsedSeq = parseInt(rawSeq, 10);
+    var seq = (isFinite(parsedSeq) && parsedSeq >= 0) ? parsedSeq : 0;
+    var startedAt = parseInt(rawTs, 10);
+    if (!isFinite(startedAt) || startedAt < 0) startedAt = 0;
+    var isOdd = (seq % 2) === 1;
+    var isStale = isOdd && startedAt > 0 && (Date.now() - startedAt > DATA_WRITE_STALE_MS);
+    return {
+      seq: seq,
+      startedAt: startedAt,
+      inProgress: isOdd && !isStale,
+      stale: isStale
+    };
+  } catch (e) {
+    return { seq: 0, startedAt: 0, inProgress: false, stale: false };
+  }
+}
+
+function beginDataMutation_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var state = getDataWriteSeqState_();
+    var baseEven = (state.seq % 2 === 1) ? state.seq + 1 : state.seq;
+    var oddSeq = baseEven + 1;
+    props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(oddSeq));
+    props.setProperty(DATA_WRITE_TS_PROP_KEY, String(Date.now()));
+    return oddSeq;
+  } catch (e) {
+    console.error("Gagal menandai awal mutasi seqlock: " + e);
+    return -1;
+  }
+}
+
+function endDataMutation_(oddSeq) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var targetEven = (typeof oddSeq === "number" && oddSeq >= 1 && oddSeq % 2 === 1)
+      ? oddSeq + 1
+      : (function() {
+        var s = getDataWriteSeqState_().seq;
+        return (s % 2 === 1) ? s + 1 : s;
+      })();
+    props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(targetEven));
+    props.deleteProperty(DATA_WRITE_TS_PROP_KEY);
+    return targetEven;
+  } catch (e) {
+    console.error("Gagal menutup penanda mutasi seqlock: " + e);
+    return -1;
+  }
+}
+
 function getDataVersion_() {
   try {
     var raw = PropertiesService.getScriptProperties().getProperty(DATA_VERSION_PROP_KEY);
@@ -6097,7 +6260,7 @@ function finalizeAllDataForSession_(payloadResult, session) {
       var method = String(t.metode || "").toUpperCase();
       return !t.isCancelled && method !== "REVISI METER" && method !== "REVISI PEMBAYARAN";
     }).length;
-    return {
+    var nonAdminOut = {
       status: payloadResult.status,
       apiVersion: payloadResult.apiVersion,
       dataVersion: payloadResult.dataVersion,
@@ -6115,8 +6278,12 @@ function finalizeAllDataForSession_(payloadResult, session) {
       hasOlderHistory: false,
       includeAllHistory: false
     };
+    if (payloadResult.snapshotUnstable) {
+      nonAdminOut.snapshotUnstable = true;
+    }
+    return nonAdminOut;
   }
-  return {
+  var adminOut = {
     status: payloadResult.status,
     apiVersion: payloadResult.apiVersion,
     dataVersion: payloadResult.dataVersion,
@@ -6129,6 +6296,10 @@ function finalizeAllDataForSession_(payloadResult, session) {
     hasOlderHistory: payloadResult.hasOlderHistory === true,
     includeAllHistory: payloadResult.includeAllHistory === true
   };
+  if (payloadResult.snapshotUnstable) {
+    adminOut.snapshotUnstable = true;
+  }
+  return adminOut;
 }
 
 function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt) {
@@ -6136,14 +6307,25 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
   var isNonAdmin = isPetugasSession_(session) || isPencatatSession_(session);
   var effectiveFilter = isNonAdmin ? "" : periodeFilter;
   var effectiveIncludeAll = !isNonAdmin && includeAllHistory === true;
+  var startWriteState = getDataWriteSeqState_();
   var startVersion = getDataVersion_();
   var cacheKey = getAllDataCacheKey_(effectiveFilter, effectiveIncludeAll, startVersion);
-  try {
-    var cachedJson = readChunkedAllDataCache_(CacheService.getScriptCache(), cacheKey);
-    if (cachedJson) {
-      return finalizeAllDataForSession_(JSON.parse(cachedJson), session);
+  if (!startWriteState.inProgress) {
+    try {
+      var cachedJson = readChunkedAllDataCache_(CacheService.getScriptCache(), cacheKey);
+      if (cachedJson) {
+        var checkWriteAfterCache = getDataWriteSeqState_();
+        if (!checkWriteAfterCache.inProgress && checkWriteAfterCache.seq === startWriteState.seq) {
+          return finalizeAllDataForSession_(JSON.parse(cachedJson), session);
+        }
+      }
+    } catch (e) {}
+  } else if (retryAttempt < 2) {
+    if (typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
+      try { Utilities.sleep(150); } catch (eSleep) {}
     }
-  } catch (e) {}
+    return ambilSemuaData(periodeFilter, session, includeAllHistory, retryAttempt + 1);
+  }
 
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var settings = ambilSettings().settings;
@@ -6264,11 +6446,20 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
   
   var revisionRequests = ambilPengajuanRevisi_(ss);
 
+  var endWriteState = getDataWriteSeqState_();
   var endVersion = getDataVersion_();
-  if (endVersion !== startVersion && retryAttempt < 2) {
+  var snapshotUnstable = (
+    startWriteState.inProgress ||
+    endWriteState.inProgress ||
+    endWriteState.seq !== startWriteState.seq ||
+    endVersion !== startVersion
+  );
+  if (snapshotUnstable && retryAttempt < 2) {
+    if (endWriteState.inProgress && typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
+      try { Utilities.sleep(150); } catch (eSleepEnd) {}
+    }
     return ambilSemuaData(periodeFilter, session, includeAllHistory, retryAttempt + 1);
   }
-  var snapshotUnstable = endVersion !== startVersion;
 
   var payloadResult = {
     status: "success",
@@ -6479,7 +6670,7 @@ function resetPasswordAdminDarurat(usernameInput, passwordBaruInput) {
     sheetUsers.getRange(foundRow, 3).setNumberFormat("@").setValue(hashedPass);
     SpreadsheetApp.flush();
 
-    revokeSessionsForUsername(foundUser);
+    var emergencyRevokeRes = revokeSessionsForUsername(foundUser);
     clearUserActivityCache_(foundUser);
     clearUserRoleCache_(foundUser);
 
@@ -6503,10 +6694,20 @@ function resetPasswordAdminDarurat(usernameInput, passwordBaruInput) {
       meta: { source: "apps-script-editor" }
     });
 
-    return {
+    var emergencyResp = {
       success: true,
-      message: "Password Admin '" + foundUser + "' berhasil direset. Seluruh sesi lama telah dicabut."
+      message: (emergencyRevokeRes && !emergencyRevokeRes.ok)
+        ? "Password Admin '" + foundUser + "' berhasil direset, tetapi pencabutan sebagian sesi lama belum tuntas."
+        : "Password Admin '" + foundUser + "' berhasil direset. Seluruh sesi lama telah dicabut."
     };
+    if (emergencyRevokeRes && !emergencyRevokeRes.ok) {
+      emergencyResp.sessionRevocationFailed = true;
+      emergencyResp.revocationErrors = emergencyRevokeRes.errors;
+      emergencyResp.sessionRevocationWarning = emergencyRevokeRes.authVersion < 0
+        ? "authVersion dan pembersihan sesi lama gagal dipastikan."
+        : "authVersion telah dinaikkan, tetapi sebagian pembersihan cache/properti sesi gagal.";
+    }
+    return emergencyResp;
   } finally {
     if (hasLock) {
       try { lock.releaseLock(); } catch (eRel) {}

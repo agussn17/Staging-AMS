@@ -5939,12 +5939,22 @@ function ambilArchivedReports_(ss, settings, allTransactions) {
         var hasValidMKini = mKiniRaw !== "" && mKiniRaw !== null && mKiniRaw !== undefined && isFinite(Number(mKiniRaw));
         var isRecorded = hasValidMKini && Number(mKiniRaw) >= mLalu;
         var mKini = hasValidMKini ? Number(mKiniRaw) : mLalu;
-        var mPemakaian = Number(mRows[m][4]) || Math.max(0, mKini - mLalu);
-        var mTarif = Number(mRows[m][5]) || fallbackTarif;
+        var parseArchiveNumOrFallback_ = function(rawVal, fallbackVal) {
+          if (rawVal === "" || rawVal === null || rawVal === undefined || typeof rawVal === "boolean") {
+            return fallbackVal;
+          }
+          if (typeof rawVal === "string" && rawVal.trim() === "") {
+            return fallbackVal;
+          }
+          var parsedVal = Number(rawVal);
+          return isFinite(parsedVal) ? parsedVal : fallbackVal;
+        };
+        var mPemakaian = parseArchiveNumOrFallback_(mRows[m][4], Math.max(0, mKini - mLalu));
+        var mTarif = parseArchiveNumOrFallback_(mRows[m][5], fallbackTarif);
         if (!detectedTarif && mTarif > 0) detectedTarif = mTarif;
-        var mBiayaAir = Number(mRows[m][6]) || (mPemakaian * mTarif);
-        var mTunggakanLalu = Number(mRows[m][7]) || 0;
-        var mTotalTagihan = Number(mRows[m][8]) || (mBiayaAir + mTunggakanLalu);
+        var mBiayaAir = parseArchiveNumOrFallback_(mRows[m][6], mPemakaian * mTarif);
+        var mTunggakanLalu = parseArchiveNumOrFallback_(mRows[m][7], 0);
+        var mTotalTagihan = parseArchiveNumOrFallback_(mRows[m][8], mBiayaAir + mTunggakanLalu);
         var mStatusRaw = String(mRows[m][9] || "").trim().toUpperCase();
         var mFotoUrl = String(mRows[m][10] || "").trim();
         var matchedCust = archCustMap[mIdUpper];

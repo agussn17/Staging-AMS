@@ -2978,6 +2978,86 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     const allAuditReqIds = shAudit.getDataRange().getValues().slice(1).map((r: any[]) => String(r[1]).replace(/^'/, ''));
     expect(allAuditReqIds).toContain('REQ-AUDIT-ORPHAN-1');
   });
+
+  it('23. Perbaikan Validasi Pembayaran, Nilai Nol Arsip, & Status Kolom J INPUT METER', () => {
+    // 1. prosesPembayaran wajib menolak bila sheet PEMBAYARAN hilang (jalur normal & retry [pending-saldo])
+    const envPay = createBootstrappedEnv();
+    const { token: adminPayToken } = envPay.loginAs('admin', 'AdminPass#123');
+    expect(envPay.invokePost('addCustomer', { id: 'P101', nama: 'Warga Uji Bayar', meterAwal: 10, tunggakan: 50000 }, adminPayToken).success).toBe(true);
+    const shPelPay = envPay.ss.getSheetByName('DATA PELANGGAN')!;
+    const shRiwPay = envPay.ss.getSheetByName('RIWAYAT PEMBAYARAN')!;
+    const shInputPay = envPay.ss.getSheetByName('INPUT METER')!;
+    const shPembPay = envPay.ss.getSheetByName('PEMBAYARAN')!;
+    const riwRowsBefore = shRiwPay.getLastRow();
+    envPay.ss.deleteSheet(shPembPay);
+
+    const normalMissingRes = envPay.ctx.prosesPembayaran('P101', 50000, 'Tunai', 'Kasir', 'Uji sheet hilang', 'TRX-MISS-0001', '', false, 'admin');
+    expect(normalMissingRes.success).toBe(false);
+    expect(normalMissingRes.code).toBe('MISSING_PAYMENT_SHEET');
+    expect(normalMissingRes.retryable).toBe(false);
+    expect(shRiwPay.getLastRow()).toBe(riwRowsBefore);
+    expect(Number(shPelPay.getRange(2, 4).getValue())).toBe(50000);
+    expect(String(shInputPay.getRange(2, 10).getValue())).toBe('BELUM LUNAS');
+
+    // Suntik transaksi [pending-saldo] saat PEMBAYARAN tidak ada -> retry wajib ditolak & penanda tetap [pending-saldo]
+    shRiwPay.appendRow(['TRX-PEND-MISS1', '2026-12-20 10:00:00', 'P101', 'Warga Uji Bayar', 20000, 30000, 'Tunai', 'Kasir', '2026-12-20 10:00:00', '', 'Uji retry [pending-saldo]', 'admin']);
+    const pendingRowNum = shRiwPay.getLastRow();
+    const retryMissingRes = envPay.ctx.prosesPembayaran('P101', 20000, 'Tunai', 'Kasir', 'Uji retry', 'TRX-PEND-MISS1', '', false, 'admin');
+    expect(retryMissingRes.success).toBe(false);
+    expect(retryMissingRes.code).toBe('MISSING_PAYMENT_SHEET');
+    expect(retryMissingRes.retryable).toBe(false);
+    expect(String(shRiwPay.getRange(pendingRowNum, 11).getValue())).toContain('[pending-saldo]');
+    expect(String(shRiwPay.getRange(pendingRowNum, 11).getValue())).not.toContain('[saldo-applied]');
+    expect(Number(shPelPay.getRange(2, 4).getValue())).toBe(50000);
+
+    // 2. ambilArchivedReportsApi_ menjaga angka 0 sah dan hanya fallback untuk sel kosong/whitespace/non-numerik
+    const envArch = createBootstrappedEnv();
+    const { token: adminArchToken } = envArch.loginAs('admin', 'AdminPass#123');
+    const shSettingArch = envArch.ss.getSheetByName('SETTING')!;
+    const fallbackTarif = Number(shSettingArch.getRange('B1').getValue());
+    expect(fallbackTarif).toBeGreaterThan(0);
+    const shArchMeter = envArch.ss.insertSheet('ARSIP METER November 2026');
+    shArchMeter.appendRow(['ID', 'Nama', 'Lalu', 'Kini', 'Pakai', 'Tarif', 'Biaya', 'Tunggakan', 'Total', 'Status', 'Foto']);
+    shArchMeter.appendRow(['Z001', 'Warga Nol Eksplisit', 10, 15, 0, 0, 0, 0, 0, 'LUNAS', '']);
+    shArchMeter.appendRow(['Z002', 'Warga Kosong Fallback', 10, 15, '', '   ', null, '', undefined, 'BELUM LUNAS', '']);
+    const archRes = envArch.invokePost('getArchivedReports', {}, adminArchToken);
+    expect(archRes.success).toBe(true);
+    const novReport = archRes.archivedReports.find((r: any) => String(r.periode).includes('November 2026'));
+    expect(novReport).toBeTruthy();
+    const z001 = novReport.meterRecords.find((m: any) => m.id === 'Z001');
+    const z002 = novReport.meterRecords.find((m: any) => m.id === 'Z002');
+    expect(z001.pemakaian).toBe(0);
+    expect(z001.tarif).toBe(0);
+    expect(z001.biayaAir).toBe(0);
+    expect(z001.tunggakanLalu).toBe(0);
+    expect(z001.totalTagihan).toBe(0);
+    expect(z002.pemakaian).toBe(5);
+    expect(z002.tarif).toBe(fallbackTarif);
+    expect(z002.biayaAir).toBe(5 * fallbackTarif);
+    expect(z002.tunggakanLalu).toBe(0);
+    expect(z002.totalTagihan).toBe(5 * fallbackTarif);
+
+    // 3. deteksiDivergensiPembayaran memvalidasi status kolom J INPUT METER
+    const envDiv = createBootstrappedEnv();
+    const shPelDiv = envDiv.ss.getSheetByName('DATA PELANGGAN')!;
+    const shInDiv = envDiv.ss.getSheetByName('INPUT METER')!;
+    shPelDiv.appendRow(['S001', 'Valid Lunas', 10, 0, 'LUNAS']);
+    shInDiv.appendRow(['S001', 'Valid Lunas', 10, 20, 10, 1000, 10000, 0, 10000, 'LUNAS', '']);
+    shPelDiv.appendRow(['S002', 'Salah Belum Input', 10, 0, 'LUNAS']);
+    shInDiv.appendRow(['S002', 'Salah Belum Input', 10, '', 0, 1000, 0, 0, 0, 'LUNAS', '']);
+    shPelDiv.appendRow(['S003', 'Salah Lunas Berutang', 10, 50000, 'BELUM LUNAS']);
+    shInDiv.appendRow(['S003', 'Salah Lunas Berutang', 10, 25, 15, 1000, 15000, 35000, 50000, 'LUNAS', '']);
+    shPelDiv.appendRow(['S004', 'Salah Belum Input Berutang', 10, 25000, 'BELUM LUNAS']);
+    shInDiv.appendRow(['S004', 'Salah Belum Input Berutang', 10, '', 0, 1000, 0, 25000, 25000, 'BELUM INPUT', '']);
+
+    const divRes = envDiv.ctx.deteksiDivergensiPembayaran();
+    expect(divRes.ok).toBe(false);
+    const statusIssues = divRes.balanceMismatches.filter((x: any) => x.sheet === 'INPUT METER' && x.issue === 'INPUT_METER_STATUS_MISMATCH');
+    expect(statusIssues.some((x: any) => x.idPelanggan === 'S001')).toBe(false);
+    expect(statusIssues.find((x: any) => x.idPelanggan === 'S002')).toMatchObject({ recorded: 'LUNAS', expected: 'BELUM INPUT' });
+    expect(statusIssues.find((x: any) => x.idPelanggan === 'S003')).toMatchObject({ recorded: 'LUNAS', expected: 'BELUM LUNAS' });
+    expect(statusIssues.find((x: any) => x.idPelanggan === 'S004')).toMatchObject({ recorded: 'BELUM INPUT', expected: 'BELUM LUNAS' });
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

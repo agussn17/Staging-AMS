@@ -3266,9 +3266,19 @@ function prosesPembayaran(idPelanggan, jumlahBayar, metode, kasir, keterangan, r
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetPelanggan = ss.getSheetByName("DATA PELANGGAN");
   var sheetRiwayat = ss.getSheetByName("RIWAYAT PEMBAYARAN");
+  var sheetPembayaran = ss.getSheetByName("PEMBAYARAN");
 
   if (!sheetPelanggan || !sheetRiwayat) {
     throw new Error("Sheet DATA PELANGGAN atau RIWAYAT PEMBAYARAN belum dibuat! Jalankan Setup.gs terlebih dahulu.");
+  }
+  if (!sheetPembayaran) {
+    return {
+      success: false,
+      status: "error",
+      retryable: false,
+      code: "MISSING_PAYMENT_SHEET",
+      message: "Sheet PEMBAYARAN tidak ditemukan! Pembayaran dihentikan untuk mencegah ketidaksinkronan."
+    };
   }
 
   var requestedId = String(requestedNoTransaksi || "").trim();
@@ -3349,36 +3359,33 @@ function prosesPembayaran(idPelanggan, jumlahBayar, metode, kasir, keterangan, r
                 }
               }
             }
-            var sheetPembayaranRetry = ss.getSheetByName("PEMBAYARAN");
-            if (sheetPembayaranRetry) {
-              var hasPayRow = false;
-              if (sheetPembayaranRetry.getLastRow() >= 2) {
-                var payIds = sheetPembayaranRetry.getRange(2, 1, sheetPembayaranRetry.getLastRow() - 1, 1).getValues();
-                for (var pCheck = 0; pCheck < payIds.length; pCheck++) {
-                  if (String(payIds[pCheck][0]).trim() === requestedId) {
-                    hasPayRow = true;
-                    break;
-                  }
+            var hasPayRow = false;
+            if (sheetPembayaran.getLastRow() >= 2) {
+              var payIds = sheetPembayaran.getRange(2, 1, sheetPembayaran.getLastRow() - 1, 1).getValues();
+              for (var pCheck = 0; pCheck < payIds.length; pCheck++) {
+                if (String(payIds[pCheck][0]).trim() === requestedId) {
+                  hasPayRow = true;
+                  break;
                 }
               }
-              if (!hasPayRow) {
-                var retryTgl = formatTanggalSheet(existingRows[existingIdx][1]);
-                var retryNama = String(existingRows[existingIdx][3] || pelRetry.nama || "");
-                var retryKasir = String(existingRows[existingIdx][7] || "Admin Kasir");
-                var retryKetClean = existingNote.replace(/\[(pending-saldo|saldo-applied)\]/gi, "").trim();
-                sheetPembayaranRetry.appendRow([
-                  amanSel_(requestedId),
-                  retryTgl,
-                  amanSel_(existingCustId),
-                  amanSel_(retryNama),
-                  existingAmt + existingRem,
-                  existingAmt,
-                  existingRem,
-                  retryStatusPay,
-                  amanSel_((retryKetClean || "Pembayaran Air") + " (" + retryKasir + ")")
-                ]);
-                sheetPembayaranRetry.getRange(sheetPembayaranRetry.getLastRow(), 2).setNumberFormat("@").setValue(retryTgl);
-              }
+            }
+            if (!hasPayRow) {
+              var retryTgl = formatTanggalSheet(existingRows[existingIdx][1]);
+              var retryNama = String(existingRows[existingIdx][3] || pelRetry.nama || "");
+              var retryKasir = String(existingRows[existingIdx][7] || "Admin Kasir");
+              var retryKetClean = existingNote.replace(/\[(pending-saldo|saldo-applied)\]/gi, "").trim();
+              sheetPembayaran.appendRow([
+                amanSel_(requestedId),
+                retryTgl,
+                amanSel_(existingCustId),
+                amanSel_(retryNama),
+                existingAmt + existingRem,
+                existingAmt,
+                existingRem,
+                retryStatusPay,
+                amanSel_((retryKetClean || "Pembayaran Air") + " (" + retryKasir + ")")
+              ]);
+              sheetPembayaran.getRange(sheetPembayaran.getLastRow(), 2).setNumberFormat("@").setValue(retryTgl);
             }
             var clearedRetryNote = existingNote.replace(/\[pending-saldo\]/gi, "").replace(/\[saldo-applied\]/gi, "").trim();
             sheetRiwayat.getRange(existingIdx + 1, 11).setValue(amanSel_((clearedRetryNote ? clearedRetryNote + " " : "") + "[saldo-applied]"));
@@ -3531,21 +3538,18 @@ function prosesPembayaran(idPelanggan, jumlahBayar, metode, kasir, keterangan, r
   sheetRiwayat.getRange(lastRiwayatRow, 2).setNumberFormat("@").setValue(tanggalFormat);
   sheetRiwayat.getRange(lastRiwayatRow, 9, 1, 2).setNumberFormat("@").setValues([[serverTs, clientTsStr]]);
 
-  var sheetPembayaran = ss.getSheetByName("PEMBAYARAN");
-  if (sheetPembayaran) {
-    sheetPembayaran.appendRow([
-      amanSel_(noTransaksi),
-      tanggalFormat,
-      amanSel_(idPelanggan),
-      amanSel_(nama),
-      tunggakanAwal,
-      diterapkan,
-      sisaTunggakan,
-      statusPembayaran,
-      amanSel_((cleanKet || "Pembayaran Air") + " (" + kasirNama + ")" + catatanKembalian)
-    ]);
-    sheetPembayaran.getRange(sheetPembayaran.getLastRow(), 2).setNumberFormat("@").setValue(tanggalFormat);
-  }
+  sheetPembayaran.appendRow([
+    amanSel_(noTransaksi),
+    tanggalFormat,
+    amanSel_(idPelanggan),
+    amanSel_(nama),
+    tunggakanAwal,
+    diterapkan,
+    sisaTunggakan,
+    statusPembayaran,
+    amanSel_((cleanKet || "Pembayaran Air") + " (" + kasirNama + ")" + catatanKembalian)
+  ]);
+  sheetPembayaran.getRange(sheetPembayaran.getLastRow(), 2).setNumberFormat("@").setValue(tanggalFormat);
 
   var nextCustStatus = sisaTunggakan > 0 ? "BELUM LUNAS" : "LUNAS";
   sheetPelanggan.getRange(pRow, 4, 1, 2).setValues([[sisaTunggakan, nextCustStatus]]);
@@ -4777,6 +4781,29 @@ function deteksiDivergensiPembayaran() {
               });
             }
           }
+        }
+      }
+      var mStatusRawDiv = inputRowsDiv[id][9];
+      var mStatusDiv = String(mStatusRawDiv === null || mStatusRawDiv === undefined ? "" : mStatusRawDiv).trim().toUpperCase();
+      if (
+        pelangganMap[mKeyDiv] &&
+        pelangganMap[mKeyDiv].tunggakanValid &&
+        !formulaErrorPattern_.test(mStatusDiv)
+      ) {
+        var expectedMeterStatus = hasKiniDiv
+          ? (pelangganMap[mKeyDiv].tunggakan > 0 ? "BELUM LUNAS" : "LUNAS")
+          : (pelangganMap[mKeyDiv].tunggakan > 0 ? "BELUM LUNAS" : "BELUM INPUT");
+        if (mStatusDiv !== expectedMeterStatus) {
+          balanceMismatches.push({
+            sheet: "INPUT METER",
+            row: id + 1,
+            idPelanggan: mRawId,
+            issue: "INPUT_METER_STATUS_MISMATCH",
+            recorded: mStatusDiv,
+            expected: expectedMeterStatus,
+            tunggakan: pelangganMap[mKeyDiv].tunggakan,
+            hasMeterKini: hasKiniDiv
+          });
         }
       }
     }

@@ -3216,17 +3216,20 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     // F-05: applyRestrictedSheetProtection_ memanggil restriksi editor bila tersedia (fallback ke warningOnly bila tidak)
     let restrictedCalled = false;
     let domainEditCleared = false;
+    let fakeEditors: any[] = [{ email: 'other@example.com' }];
+    let fakeDomainEdit = true;
+    const fakeProtList: any[] = [];
     const fakeProt = {
       addEditor: () => { restrictedCalled = true; },
-      removeEditors: () => {},
-      getEditors: () => [{ email: 'other@example.com' }],
-      canDomainEdit: () => true,
-      setDomainEdit: (v: boolean) => { if (!v) domainEditCleared = true; },
+      removeEditors: (arr: any[]) => { fakeEditors = fakeEditors.filter(e => !arr.includes(e)); },
+      getEditors: () => fakeEditors.slice(),
+      canDomainEdit: () => fakeDomainEdit,
+      setDomainEdit: (v: boolean) => { fakeDomainEdit = v; if (!v) domainEditCleared = true; },
       setWarningOnly: () => {}
     };
     const fakeSheetProt = {
-      getProtections: () => [],
-      protect: () => fakeProt
+      getProtections: () => fakeProtList.slice(),
+      protect: () => { fakeProtList.push(fakeProt); return fakeProt; }
     };
     const origSession = envF1.ctx.Session;
     envF1.ctx.Session = { getEffectiveUser: () => ({ email: 'owner@example.com' }) };
@@ -3371,12 +3374,16 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     let domainEditFlag = true;
     let removedEditorsList: any[] = [];
     let addedEditorsList: any[] = [];
+    let warnEditorsList: any[] = [ownerUser, otherUser];
     const existingWarnProt = {
       isWarningOnly: () => warningOnlyFlag,
       setWarningOnly: (v: boolean) => { warningOnlyFlag = v; },
       addEditor: (u: any) => { addedEditorsList.push(u); },
-      getEditors: () => [ownerUser, otherUser],
-      removeEditors: (arr: any[]) => { removedEditorsList = arr; },
+      getEditors: () => warnEditorsList.slice(),
+      removeEditors: (arr: any[]) => {
+        removedEditorsList = arr;
+        warnEditorsList = warnEditorsList.filter(e => !arr.includes(e));
+      },
       canDomainEdit: () => domainEditFlag,
       setDomainEdit: (v: boolean) => { domainEditFlag = v; }
     };
@@ -3545,12 +3552,16 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     let warnOwnerTest = true;
     let removedOwnerTest: any[] = [];
     let domainOwnerTest = true;
+    let ownerEditorsList: any[] = [adminMe, ssOwner, extraEditor];
     const ownerProt = {
       isWarningOnly: () => warnOwnerTest,
       setWarningOnly: (v: boolean) => { warnOwnerTest = v; },
       addEditor: () => {},
-      getEditors: () => [adminMe, ssOwner, extraEditor],
-      removeEditors: (arr: any[]) => { removedOwnerTest = arr; },
+      getEditors: () => ownerEditorsList.slice(),
+      removeEditors: (arr: any[]) => {
+        removedOwnerTest = arr;
+        ownerEditorsList = ownerEditorsList.filter(e => !arr.includes(e));
+      },
       canDomainEdit: () => domainOwnerTest,
       setDomainEdit: (v: boolean) => { domainOwnerTest = v; }
     };
@@ -3652,9 +3663,10 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
         canDomainEdit: () => false,
         setDomainEdit: () => {}
       };
+      const protList: any[] = mode === 'warning-only' ? [prot] : [];
       return {
-        getProtections: () => (mode === 'warning-only' ? [prot] : []),
-        protect: () => prot
+        getProtections: () => protList.slice(),
+        protect: () => { protList.push(prot); return prot; }
       };
     };
     const fakeSsMap: Record<string, any> = {
@@ -3751,7 +3763,8 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
         canDomainEdit: () => false,
         setDomainEdit: () => {}
       };
-      return { getProtections: () => [], protect: () => prot };
+      const protList: any[] = [];
+      return { getProtections: () => protList.slice(), protect: () => { protList.push(prot); return prot; } };
     };
     const upgErrRes = env.ctx.upgradeCoreSheetsToRestrictedProtection({
       getSheetByName: (name: string) => {
@@ -4279,15 +4292,22 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     // D: Validasi semantik parseLoginFailStateJson_ & parseGlobalLoginRateState_
     // ------------------------------------------------------------------
     const nowMs = Date.now();
-    // State sah yang dihasilkan kode sendiri wajib diterima
-    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 0, lockedUntil: 0 }), nowMs).error).toBe(false);
+    // Cache miss null/undefined tetap valid sebagai state belum ada
+    expect(env.ctx.parseLoginFailStateJson_(null, nowMs)).toMatchObject({ missing: true, error: false, count: 0, tier: 0, lockedUntil: 0 });
+    expect(env.ctx.parseLoginFailStateJson_(undefined, nowMs)).toMatchObject({ missing: true, error: false, count: 0, tier: 0, lockedUntil: 0 });
+    expect(env.ctx.parseGlobalLoginRateState_(null, nowMs)).toMatchObject({ missing: true, error: false, state: null });
+    expect(env.ctx.parseGlobalLoginRateState_(undefined, nowMs)).toMatchObject({ missing: true, error: false, state: null });
+
+    // State sah yang dihasilkan writer sendiri wajib diterima
+    expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 1, tier: 0, lockedUntil: 0 }), nowMs).error).toBe(false);
     expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 4, tier: 0, lockedUntil: 0 }), nowMs).error).toBe(false);
     expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 1, lockedUntil: nowMs + 30000 }), nowMs).error).toBe(false);
     expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 2, lockedUntil: nowMs + 600000 }), nowMs).error).toBe(false);
     expect(env.ctx.parseLoginFailStateJson_(JSON.stringify({ count: 0, tier: 1, lockedUntil: nowMs - 1000 }), nowMs).error).toBe(false);
 
-    // State tidak masuk akal secara semantik wajib ditolak
+    // State tidak masuk akal secara semantik wajib ditolak (termasuk tier=0,count=0,lockedUntil=0)
     const absurdFailStates = [
+      { count: 0, tier: 0, lockedUntil: 0 },
       { count: 5, tier: 0, lockedUntil: 0 },
       { count: 99, tier: 0, lockedUntil: 0 },
       { count: 0, tier: 0, lockedUntil: nowMs + 30000 },
@@ -4303,8 +4323,9 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify({ count: 1, resetAt: nowMs + 60000 }), nowMs).error).toBe(false);
     expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify({ count: 35, resetAt: nowMs + 30000 }), nowMs).error).toBe(false);
 
-    // Global resetAt terlalu jauh di masa depan wajib ditolak
+    // Global count=0 tersimpan & resetAt terlalu jauh di masa depan wajib ditolak
     const absurdGlobalStates = [
+      { count: 0, resetAt: nowMs + 60000 },
       { count: 1, resetAt: nowMs + 120000 },
       { count: 1, resetAt: nowMs + 86400000 },
       { count: 1, resetAt: 9999999999999 }
@@ -4312,6 +4333,174 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     for (const s of absurdGlobalStates) {
       expect(env.ctx.parseGlobalLoginRateState_(JSON.stringify(s), nowMs).error).toBe(true);
     }
+  });
+
+  it('31. Proteksi Sheet Restricted Menyeluruh (verifikasi ulang, proteksi ganda, unprotected ranges, gagal edit, missing, & idempotensi)', () => {
+    const env = createBootstrappedEnv();
+    const origSession = env.ctx.Session;
+    const origLogger = env.ctx.Logger;
+    const logs: string[] = [];
+    env.ctx.Logger = { log: (m: string) => { logs.push(String(m)); } };
+
+    const ownerUser = { getEmail: () => 'owner@example.com' };
+    const adminUser = { getEmail: () => 'admin@example.com' };
+    const staffUser = { getEmail: () => 'staff@example.com' };
+    env.ctx.Session = { getEffectiveUser: () => adminUser };
+
+    const makeProt = (opts: {
+      warningOnly?: boolean;
+      domainEdit?: boolean;
+      editors?: any[];
+      unprotectedRanges?: string[];
+      stickyWarning?: boolean;
+      ignoreRemoveEditors?: boolean;
+      throwOnAddEditor?: string;
+    } = {}) => {
+      let warningOnly = opts.warningOnly === true;
+      let domainEdit = opts.domainEdit === true;
+      let editors = (opts.editors || []).slice();
+      const unprotected = (opts.unprotectedRanges || []).slice();
+      return {
+        isWarningOnly: () => warningOnly,
+        setWarningOnly: (v: boolean) => { if (!opts.stickyWarning) warningOnly = v; },
+        addEditor: (u: any) => {
+          if (opts.throwOnAddEditor) throw new Error(opts.throwOnAddEditor);
+          if (!editors.includes(u)) editors.push(u);
+        },
+        getEditors: () => editors.slice(),
+        removeEditors: (arr: any[]) => {
+          if (opts.ignoreRemoveEditors) return;
+          editors = editors.filter(e => !arr.includes(e));
+        },
+        canDomainEdit: () => domainEdit,
+        setDomainEdit: (v: boolean) => { domainEdit = v; },
+        getUnprotectedRanges: () => unprotected.slice(),
+        _state: () => ({ warningOnly, domainEdit, editors: editors.slice(), unprotected: unprotected.slice() })
+      };
+    };
+
+    const makeSheet = (initialProts: any[]) => {
+      const prots = initialProts.slice();
+      let protectCalls = 0;
+      return {
+        getParent: () => ({ getOwner: () => ownerUser }),
+        getProtections: () => prots.slice(),
+        protect: () => {
+          protectCalls++;
+          const p = makeProt({ editors: [ownerUser] });
+          prots.push(p);
+          return p;
+        },
+        _protectCalls: () => protectCalls,
+        _prots: () => prots
+      };
+    };
+
+    // 1. Sheet tanpa proteksi -> membuat 1 proteksi restricted
+    const shEmpty = makeSheet([]);
+    const resEmpty = env.ctx.applyRestrictedSheetProtectionDetailed_(shEmpty);
+    expect(resEmpty.ok).toBe(true);
+    expect(resEmpty.status).toBe('restricted');
+    expect(resEmpty.protectionCount).toBe(1);
+    expect(shEmpty._protectCalls()).toBe(1);
+
+    // 2. Sheet dengan proteksi warning-only -> upgrade in-place tanpa duplikat, jaga owner+admin, hapus staff
+    const warnProt = makeProt({ warningOnly: true, domainEdit: true, editors: [ownerUser, staffUser], unprotectedRanges: ['A2:B10'] });
+    const shWarn = makeSheet([warnProt]);
+    const resWarn = env.ctx.applyRestrictedSheetProtectionDetailed_(shWarn);
+    expect(resWarn.ok).toBe(true);
+    expect(shWarn._protectCalls()).toBe(0);
+    expect(warnProt._state().warningOnly).toBe(false);
+    expect(warnProt._state().domainEdit).toBe(false);
+    expect(warnProt._state().editors).toEqual([ownerUser, adminUser]);
+    expect(warnProt._state().unprotected).toEqual(['A2:B10']);
+
+    // 3. Sheet sudah restricted + unprotected ranges -> idempotent, unprotected ranges tidak tersentuh
+    const alreadyProt = makeProt({ warningOnly: false, domainEdit: false, editors: [ownerUser, adminUser], unprotectedRanges: ['C2:D20'] });
+    const shRestricted = makeSheet([alreadyProt]);
+    const resRestricted = env.ctx.applyRestrictedSheetProtectionDetailed_(shRestricted);
+    expect(resRestricted.ok).toBe(true);
+    expect(shRestricted._protectCalls()).toBe(0);
+    expect(alreadyProt._state().unprotected).toEqual(['C2:D20']);
+
+    // 4. Proteksi ganda: keduanya direkonsiliasi tanpa membuat proteksi ke-3
+    const dup1 = makeProt({ warningOnly: true, editors: [ownerUser, staffUser] });
+    const dup2 = makeProt({ warningOnly: true, domainEdit: true, editors: [staffUser] });
+    const shDupOk = makeSheet([dup1, dup2]);
+    const resDupOk = env.ctx.applyRestrictedSheetProtectionDetailed_(shDupOk);
+    expect(resDupOk.ok).toBe(true);
+    expect(resDupOk.protectionCount).toBe(2);
+    expect(shDupOk._protectCalls()).toBe(0);
+    expect(dup1._state().warningOnly).toBe(false);
+    expect(dup2._state().warningOnly).toBe(false);
+
+    // 5. Proteksi ganda dengan salah satu tetap warning-only -> gagal jujur warning-only
+    const dupBad1 = makeProt({ warningOnly: false, editors: [ownerUser, adminUser] });
+    const dupBad2 = makeProt({ warningOnly: true, stickyWarning: true, editors: [ownerUser] });
+    const shDupBad = makeSheet([dupBad1, dupBad2]);
+    const resDupBad = env.ctx.applyRestrictedSheetProtectionDetailed_(shDupBad);
+    expect(resDupBad.ok).toBe(false);
+    expect(resDupBad.status).toBe('warning-only');
+    expect(resDupBad.reason).toBe('STILL_WARNING_ONLY');
+
+    // 6. Editor tidak dapat dihapus diam-diam -> tertangkap oleh verifikasi ulang sebagai UNEXPECTED_EDITORS
+    const stickyEdProt = makeProt({ warningOnly: false, editors: [ownerUser, staffUser], ignoreRemoveEditors: true });
+    const shStickyEd = makeSheet([stickyEdProt]);
+    const resStickyEd = env.ctx.applyRestrictedSheetProtectionDetailed_(shStickyEd);
+    expect(resStickyEd.ok).toBe(false);
+    expect(resStickyEd.status).toBe('failed');
+    expect(resStickyEd.reason).toBe('UNEXPECTED_EDITORS');
+    expect(resStickyEd.error).toContain('staff@example.com');
+
+    // 7. Error izin saat addEditor -> status failed dengan reason & error spesifik
+    const permErrProt = makeProt({ warningOnly: false, editors: [ownerUser], throwOnAddEditor: 'Permission denied' });
+    const shPermErr = makeSheet([permErrProt]);
+    const resPermErr = env.ctx.applyRestrictedSheetProtectionDetailed_(shPermErr);
+    expect(resPermErr.ok).toBe(false);
+    expect(resPermErr.status).toBe('failed');
+    expect(resPermErr.reason).toBe('INSUFFICIENT_PERMISSION_OR_ERROR');
+    expect(resPermErr.error).toContain('Permission denied');
+
+    // 8. upgradeCoreSheetsToRestrictedProtection(): failedCount=0 + warningOnlyCount>0 wajib success=false & sheet hilang ber-reason
+    const coreNames = [
+      'SETTING', 'DATA PELANGGAN', 'INPUT METER', 'PEMBAYARAN', 'RIWAYAT PEMBAYARAN',
+      'LAPORAN', 'DASHBOARD', 'USERS', 'AUDIT_LOG', 'PENGAJUAN_REVISI'
+    ];
+    const mixedMap: Record<string, any> = {};
+    for (const nm of coreNames) {
+      mixedMap[nm] = nm === 'AUDIT_LOG'
+        ? makeSheet([makeProt({ warningOnly: true, stickyWarning: true, editors: [ownerUser] })])
+        : (nm === 'PENGAJUAN_REVISI' ? null : makeSheet([makeProt({ warningOnly: true, editors: [ownerUser, staffUser] })]));
+    }
+    const mixedSummary = env.ctx.upgradeCoreSheetsToRestrictedProtection({ getSheetByName: (n: string) => mixedMap[n] || null });
+    expect(mixedSummary.success).toBe(false);
+    expect(mixedSummary.failedCount).toBe(0);
+    expect(mixedSummary.warningOnlyCount).toBe(1);
+    expect(mixedSummary.missingCount).toBe(1);
+    expect(mixedSummary.restrictedCount).toBe(8);
+    expect(mixedSummary.sheets.find((s: any) => s.sheet === 'AUDIT_LOG')).toMatchObject({ status: 'warning-only', reason: 'STILL_WARNING_ONLY' });
+    expect(mixedSummary.sheets.find((s: any) => s.sheet === 'PENGAJUAN_REVISI')).toMatchObject({ status: 'missing', reason: 'SHEET_NOT_FOUND' });
+
+    // 9. Idempotensi penuh: 10 sheet sehat dijalankan 2x -> keduanya success=true & protect() hanya dipanggil pada run pertama
+    const idempMap: Record<string, any> = {};
+    for (const nm of coreNames) {
+      idempMap[nm] = makeSheet([]);
+    }
+    const run1 = env.ctx.upgradeCoreSheetsToRestrictedProtection({ getSheetByName: (n: string) => idempMap[n] || null });
+    const run2 = env.ctx.upgradeCoreSheetsToRestrictedProtection({ getSheetByName: (n: string) => idempMap[n] || null });
+    expect(run1.success).toBe(true);
+    expect(run1.restrictedCount).toBe(10);
+    expect(run2.success).toBe(true);
+    expect(run2.restrictedCount).toBe(10);
+    expect(run2.warningOnlyCount).toBe(0);
+    expect(run2.failedCount).toBe(0);
+    expect(run2.missingCount).toBe(0);
+    for (const nm of coreNames) {
+      expect(idempMap[nm]._protectCalls()).toBe(1);
+    }
+
+    env.ctx.Session = origSession;
+    env.ctx.Logger = origLogger;
   });
 });
 

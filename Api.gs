@@ -1373,6 +1373,10 @@ function parseLoginFailStateJson_(raw, nowMsOpt) {
   if (parsed.count >= LOGIN_MAX_FAILED_ATTEMPTS) {
     return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
   }
+  // Writer normal tidak pernah menyimpan tier=0 dengan count=0 (null/undefined adalah cache miss).
+  if (parsed.tier === 0 && parsed.count < 1) {
+    return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
+  }
   if (maxTier > 0 && parsed.tier === 0 && parsed.lockedUntil !== 0) {
     return { missing: false, error: true, count: 0, tier: 0, lockedUntil: 0 };
   }
@@ -1409,6 +1413,10 @@ function parseGlobalLoginRateState_(raw, nowMsOpt) {
     !isStrictSafeNonNegInt_(state.resetAt) ||
     state.resetAt <= 0
   ) {
+    return { missing: false, error: true, state: null };
+  }
+  // Writer global selalu memulai counter dari 1; count=0 tersimpan dianggap korup.
+  if (state.count < 1) {
     return { missing: false, error: true, state: null };
   }
   var nowMs = typeof nowMsOpt === "number" && isFinite(nowMsOpt) ? nowMsOpt : Date.now();

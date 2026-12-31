@@ -3226,6 +3226,189 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(restrictedCalled).toBe(true);
     expect(domainEditCleared).toBe(true);
   });
+
+  it('25. Tindak Lanjut Audit 6424329 (F-02 seqlock fail-closed & stale >6m, F-05 migrasi proteksi warningOnly)', () => {
+    // F-02a: beginDataMutation_ gagal menulis ScriptProperties -> doPost membatalkan mutasi (SNAPSHOT_LOCK_UNAVAILABLE) & rollback TS bila SEQ gagal
+    const envF2 = createBootstrappedEnv();
+    const { token: adminF2 } = envF2.loginAs('admin', 'AdminPass#123');
+    const origGetPropsF2 = envF2.ctx.PropertiesService.getScriptProperties;
+    let failSeqOnly = true;
+    envF2.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetPropsF2();
+      return {
+        ...base,
+        setProperty: (key: string, val: string) => {
+          if (failSeqOnly && key === 'AIR_DATA_WRITE_SEQ') {
+            throw new Error('Simulasi gagal menulis AIR_DATA_WRITE_SEQ');
+          }
+          return base.setProperty(key, val);
+        }
+      };
+    };
+    const abortRes = envF2.invokePost('addCustomer', {
+      id: 'FAIL01',
+      nama: 'Tidak Boleh Masuk',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminF2);
+    envF2.ctx.PropertiesService.getScriptProperties = origGetPropsF2;
+    expect(abortRes.success).toBe(false);
+    expect(abortRes.code).toBe('SNAPSHOT_LOCK_UNAVAILABLE');
+    expect(abortRes.retryable).toBe(true);
+    const propsCheck = origGetPropsF2();
+    expect(propsCheck.getProperty('AIR_DATA_WRITE_TS')).toBeNull();
+    const custRowsAfterAbort = envF2.ss.getSheetByName('DATA PELANGGAN')!.getDataRange().getValues();
+    expect(custRowsAfterAbort.some((r: any[]) => String(r[0]).trim() === 'FAIL01')).toBe(false);
+
+    // F-02b: getDataWriteSeqState_ gagal membaca ScriptProperties -> fail-closed (inProgress: true, error: true) & getAllData tidak memakai/menulis cache
+    const cacheF2 = envF2.ctx.CacheService.getScriptCache();
+    expect(envF2.invokePost('getAllData', {}, adminF2).snapshotUnstable).toBeUndefined();
+    const verF2 = envF2.ctx.getDataVersion_();
+    const stableCacheKey = envF2.ctx.getAllDataCacheKey_('', false, verF2);
+    expect(cacheF2.get(stableCacheKey)).toBeTruthy();
+    envF2.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetPropsF2();
+      return {
+        ...base,
+        getProperty: (key: string) => {
+          if (key === 'AIR_DATA_WRITE_SEQ') {
+            throw new Error('Simulasi gagal membaca AIR_DATA_WRITE_SEQ');
+          }
+          return base.getProperty(key);
+        }
+      };
+    };
+    const errSeqState = envF2.ctx.getDataWriteSeqState_();
+    expect(errSeqState.error).toBe(true);
+    expect(errSeqState.inProgress).toBe(true);
+    expect(errSeqState.seq).toBe(-1);
+    expect(envF2.ctx.beginDataMutation_()).toBe(-1);
+    const readOnSeqErr = envF2.invokePost('getAllData', {}, adminF2);
+    envF2.ctx.PropertiesService.getScriptProperties = origGetPropsF2;
+    expect(readOnSeqErr.snapshotUnstable).toBe(true);
+
+    // F-02c: Mutasi aktif 120 detik (>60s lama) TETAP inProgress; mutasi >390 detik dianggap stale dan pulih di beginDataMutation_ berikutnya
+    expect(envF2.ctx.DATA_WRITE_STALE_MS).toBeGreaterThanOrEqual(360000);
+    const pStale = origGetPropsF2();
+    pStale.setProperty('AIR_DATA_WRITE_SEQ', '7');
+    pStale.setProperty('AIR_DATA_WRITE_TS', String(Date.now() - 120000));
+    const state120s = envF2.ctx.getDataWriteSeqState_();
+    expect(state120s.inProgress).toBe(true);
+    expect(state120s.stale).toBe(false);
+    pStale.setProperty('AIR_DATA_WRITE_TS', String(Date.now() - 400000));
+    const state400s = envF2.ctx.getDataWriteSeqState_();
+    expect(state400s.stale).toBe(true);
+    expect(state400s.inProgress).toBe(false);
+    const recoveredOdd = envF2.ctx.beginDataMutation_();
+    expect(recoveredOdd).toBe(9);
+    expect(envF2.ctx.endDataMutation_(recoveredOdd)).toBe(10);
+
+    // F-02d: Deferred photo attach membatalkan penulisan link bila seqlock kedua gagal dan menghapus foto Drive yatim
+    expect(envF2.invokePost('addCustomer', {
+      id: 'PHT01',
+      nama: 'Pelanggan Foto Guard',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminF2).success).toBe(true);
+    let seqWriteCount = 0;
+    let deletedOrphanUrl = '';
+    const origDeleteDrive = envF2.ctx.hapusFotoMeterDrive_;
+    const origUploadDrive = envF2.ctx.simpanFotoMeterKeDrive;
+    envF2.ctx.simpanFotoMeterKeDrive = () => 'https://drive.google.com/file/d/FAKE_ORPHAN_ID/view';
+    envF2.ctx.hapusFotoMeterDrive_ = (u: string) => { deletedOrphanUrl = u; return true; };
+    envF2.ctx.PropertiesService.getScriptProperties = () => {
+      const base = origGetPropsF2();
+      return {
+        ...base,
+        setProperty: (key: string, val: string) => {
+          if (key === 'AIR_DATA_WRITE_SEQ' && (parseInt(val, 10) % 2 === 1)) {
+            seqWriteCount++;
+            if (seqWriteCount === 2) {
+              throw new Error('Simulasi seqlock gagal pada deferred attach');
+            }
+          }
+          return base.setProperty(key, val);
+        }
+      };
+    };
+    const saveMeterGuardRes = envF2.invokePost('saveMeter', {
+      id: 'PHT01',
+      meterKini: 15,
+      periode: 'Desember 2026',
+      fotoMeter: VALID_PNG_DATA_URL,
+      actionId: 'MTR-SEQ-GUARD-01'
+    }, adminF2);
+    envF2.ctx.PropertiesService.getScriptProperties = origGetPropsF2;
+    envF2.ctx.hapusFotoMeterDrive_ = origDeleteDrive;
+    envF2.ctx.simpanFotoMeterKeDrive = origUploadDrive;
+    expect(saveMeterGuardRes.success).toBe(true);
+    expect(saveMeterGuardRes.fotoUrl || '').toBe('');
+    expect(saveMeterGuardRes.photoWarning).toContain('kunci konsistensi');
+    expect(deletedOrphanUrl).toBe('https://drive.google.com/file/d/FAKE_ORPHAN_ID/view');
+    const phtRow = envF2.ss.getSheetByName('INPUT METER')!.getDataRange().getValues().find((r: any[]) => String(r[0]).trim() === 'PHT01');
+    expect(String(phtRow?.[10] || '').trim()).toBe('');
+
+    // F-05a: Upgrade proteksi warningOnly yang sudah ada menjadi restricted (mempertahankan owner, menghapus editor lain, mematikan domainEdit)
+    const ownerUser = { getEmail: () => 'Owner@Example.com' };
+    const otherUser = { getEmail: () => 'staff@example.com' };
+    let warningOnlyFlag = true;
+    let domainEditFlag = true;
+    let removedEditorsList: any[] = [];
+    let addedEditorsList: any[] = [];
+    const existingWarnProt = {
+      isWarningOnly: () => warningOnlyFlag,
+      setWarningOnly: (v: boolean) => { warningOnlyFlag = v; },
+      addEditor: (u: any) => { addedEditorsList.push(u); },
+      getEditors: () => [ownerUser, otherUser],
+      removeEditors: (arr: any[]) => { removedEditorsList = arr; },
+      canDomainEdit: () => domainEditFlag,
+      setDomainEdit: (v: boolean) => { domainEditFlag = v; }
+    };
+    let protectCalledOnExisting = false;
+    const sheetWithExistingWarn = {
+      getProtections: () => [existingWarnProt],
+      protect: () => { protectCalledOnExisting = true; return existingWarnProt; }
+    };
+    const origSession = envF2.ctx.Session;
+    envF2.ctx.Session = { getEffectiveUser: () => ownerUser };
+    expect(envF2.ctx.applyRestrictedSheetProtection_(sheetWithExistingWarn)).toBe(true);
+    expect(protectCalledOnExisting).toBe(false);
+    expect(warningOnlyFlag).toBe(false);
+    expect(domainEditFlag).toBe(false);
+    expect(addedEditorsList.length).toBe(1);
+    expect(removedEditorsList).toEqual([otherUser]);
+
+    // F-05b: Bila restriksi editor gagal pada proteksi warningOnly yang sudah ada -> warningOnly dipulihkan dan mengembalikan false
+    let warnRestored = true;
+    const failingExistingProt = {
+      isWarningOnly: () => warnRestored,
+      setWarningOnly: (v: boolean) => { warnRestored = v; },
+      addEditor: () => { throw new Error('Akses pemilik ditolak'); },
+      getEditors: () => [otherUser],
+      removeEditors: () => {},
+      canDomainEdit: () => false,
+      setDomainEdit: () => {}
+    };
+    expect(envF2.ctx.applyRestrictedSheetProtection_({
+      getProtections: () => [failingExistingProt],
+      protect: () => failingExistingProt
+    })).toBe(false);
+    expect(warnRestored).toBe(true);
+
+    // F-05c: Sheet baru tanpa Session.getEffectiveUser -> fallback ke warningOnly dan jujur mengembalikan false
+    let newWarnFlag = false;
+    const newFallbackProt = {
+      isWarningOnly: () => newWarnFlag,
+      setWarningOnly: (v: boolean) => { newWarnFlag = v; }
+    };
+    envF2.ctx.Session = undefined;
+    expect(envF2.ctx.applyRestrictedSheetProtection_({
+      getProtections: () => [],
+      protect: () => newFallbackProt
+    })).toBe(false);
+    expect(newWarnFlag).toBe(true);
+    envF2.ctx.Session = origSession;
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

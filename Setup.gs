@@ -796,9 +796,22 @@ function setupSheetPengajuanRevisi(ss, forceReset) {
 
 function applyRestrictedSheetProtection_(sheet) {
   if (!sheet || typeof sheet.getProtections !== "function" || typeof sheet.protect !== "function") return false;
-  try {
-    if (sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET).length > 0) return false;
-    var protection = sheet.protect();
+  var getUserEmailLower_ = function(u) {
+    if (!u) return "";
+    try {
+      if (typeof u.getEmail === "function") return String(u.getEmail() || "").trim().toLowerCase();
+      if (typeof u.email === "string") return String(u.email).trim().toLowerCase();
+    } catch (eMail) {}
+    return "";
+  };
+  var restrictSingleProtection_ = function(protection, isExisting) {
+    if (!protection) return false;
+    var wasWarningOnly = false;
+    try {
+      if (typeof protection.isWarningOnly === "function") {
+        wasWarningOnly = protection.isWarningOnly() === true;
+      }
+    } catch (eWarnRead) {}
     if (
       typeof Session !== "undefined" &&
       typeof Session.getEffectiveUser === "function" &&
@@ -808,24 +821,54 @@ function applyRestrictedSheetProtection_(sheet) {
     ) {
       try {
         var me = Session.getEffectiveUser();
+        var myEmail = getUserEmailLower_(me);
+        if (wasWarningOnly && typeof protection.setWarningOnly === "function") {
+          protection.setWarningOnly(false);
+        }
         protection.addEditor(me);
-        protection.removeEditors(protection.getEditors());
+        var currentEditors = protection.getEditors() || [];
+        var toRemove = [];
+        for (var i = 0; i < currentEditors.length; i++) {
+          var ed = currentEditors[i];
+          var edEmail = getUserEmailLower_(ed);
+          if (myEmail && edEmail === myEmail) continue;
+          toRemove.push(ed);
+        }
+        if (toRemove.length > 0) {
+          protection.removeEditors(toRemove);
+        }
         if (typeof protection.canDomainEdit === "function" && typeof protection.setDomainEdit === "function" && protection.canDomainEdit()) {
           protection.setDomainEdit(false);
         }
+        if (typeof protection.isWarningOnly === "function" && protection.isWarningOnly() === true) {
+          return false;
+        }
         return true;
       } catch (errRestrict) {
-        if (typeof protection.setWarningOnly === "function") {
-          protection.setWarningOnly(true);
-          return true;
+        if (typeof protection.setWarningOnly === "function" && (!isExisting || wasWarningOnly)) {
+          try { protection.setWarningOnly(true); } catch (eRestoreWarn) {}
         }
         return false;
       }
     }
-    if (typeof protection.setWarningOnly === "function") {
-      protection.setWarningOnly(true);
-      return true;
+    if (typeof protection.setWarningOnly === "function" && (!isExisting || wasWarningOnly)) {
+      try { protection.setWarningOnly(true); } catch (eFallbackWarn) {}
     }
+    return false;
+  };
+  try {
+    var existingProtections = sheet.getProtections(SpreadsheetApp.ProtectionType.SHEET) || [];
+    if (existingProtections.length > 0) {
+      var allRestricted = true;
+      for (var p = 0; p < existingProtections.length; p++) {
+        if (!restrictSingleProtection_(existingProtections[p], true)) {
+          allRestricted = false;
+        }
+      }
+      return allRestricted;
+    }
+    var newProtection = sheet.protect();
+    return restrictSingleProtection_(newProtection, false);
   } catch (errProtect) {}
   return false;
 }

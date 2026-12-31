@@ -272,6 +272,15 @@ function doPost(e) {
     var mutationSeqToken = -1;
     if (writeActions.indexOf(action) !== -1) {
       mutationSeqToken = beginDataMutation_();
+      if (mutationSeqToken < 0) {
+        return ContentService.createTextOutput(JSON.stringify({
+          success: false,
+          status: "error",
+          retryable: true,
+          code: "SNAPSHOT_LOCK_UNAVAILABLE",
+          message: "Gagal menandai awal mutasi data di server. Operasi dibatalkan demi konsistensi snapshot. Silakan coba lagi."
+        })).setMimeType(ContentService.MimeType.JSON);
+      }
     }
 
     if (action === "logout") {
@@ -701,25 +710,30 @@ function doPost(e) {
           photoLockAcquired = lock.tryLock(10000);
           if (photoLockAcquired) {
             deferredSeqToken = beginDataMutation_();
-            var attachRes = simpanLinkFotoMeterDeferred_(
-              pendingPhotoUpload.idPelanggan,
-              pendingPhotoUpload.targetRow,
-              pendingPhotoUpload.meterKini,
-              uploadedFotoUrl,
-              pendingPhotoUpload.saveMeterCacheKey
-            );
-            if (attachRes && attachRes.ok) {
-              res.fotoUrl = uploadedFotoUrl;
-              try {
-                clearAllDataCache_();
-                res.dataVersion = naikkanDataVersion_();
-              } catch (eDeferredRefresh) {
-                console.error("Gagal menyegarkan cache/dataVersion pasca-foto: " + eDeferredRefresh);
-                res.versionRefreshPending = true;
-              }
-            } else {
+            if (deferredSeqToken < 0) {
               hapusFotoMeterDrive_(uploadedFotoUrl);
-              res.photoWarning = "Data meter tersimpan, tetapi baris meter berubah saat foto diunggah sehingga foto tidak ditempel.";
+              res.photoWarning = "Data meter tersimpan, tetapi gagal menandai kunci konsistensi saat menempelkan link foto. Silakan unggah ulang lewat Revisi Meter.";
+            } else {
+              var attachRes = simpanLinkFotoMeterDeferred_(
+                pendingPhotoUpload.idPelanggan,
+                pendingPhotoUpload.targetRow,
+                pendingPhotoUpload.meterKini,
+                uploadedFotoUrl,
+                pendingPhotoUpload.saveMeterCacheKey
+              );
+              if (attachRes && attachRes.ok) {
+                res.fotoUrl = uploadedFotoUrl;
+                try {
+                  clearAllDataCache_();
+                  res.dataVersion = naikkanDataVersion_();
+                } catch (eDeferredRefresh) {
+                  console.error("Gagal menyegarkan cache/dataVersion pasca-foto: " + eDeferredRefresh);
+                  res.versionRefreshPending = true;
+                }
+              } else {
+                hapusFotoMeterDrive_(uploadedFotoUrl);
+                res.photoWarning = "Data meter tersimpan, tetapi baris meter berubah saat foto diunggah sehingga foto tidak ditempel.";
+              }
             }
             writeDeferredAuditOnce_();
           } else {
@@ -5794,7 +5808,7 @@ var ALL_DATA_CACHE_TTL = 60; // Simpan cache selama 60 detik
 
 var DATA_WRITE_SEQ_PROP_KEY = "AIR_DATA_WRITE_SEQ";
 var DATA_WRITE_TS_PROP_KEY = "AIR_DATA_WRITE_TS";
-var DATA_WRITE_STALE_MS = 60000;
+var DATA_WRITE_STALE_MS = 390000; // 6,5 menit (melampaui batas eksekusi 6 menit Google Apps Script)
 
 function getDataWriteSeqState_() {
   try {
@@ -5811,10 +5825,13 @@ function getDataWriteSeqState_() {
       seq: seq,
       startedAt: startedAt,
       inProgress: isOdd && !isStale,
-      stale: isStale
+      stale: isStale,
+      error: false
     };
   } catch (e) {
-    return { seq: 0, startedAt: 0, inProgress: false, stale: false };
+    console.error("Gagal membaca status seqlock ScriptProperties: " + e);
+    // Fail-closed: anggap snapshot tidak stabil bila ScriptProperties gagal dibaca
+    return { seq: -1, startedAt: 0, inProgress: true, stale: false, error: true };
   }
 }
 
@@ -5822,10 +5839,20 @@ function beginDataMutation_() {
   try {
     var props = PropertiesService.getScriptProperties();
     var state = getDataWriteSeqState_();
+    if (state.error) {
+      console.error("Gagal menandai awal mutasi seqlock: status sebelumnya tidak dapat dibaca.");
+      return -1;
+    }
     var baseEven = (state.seq % 2 === 1) ? state.seq + 1 : state.seq;
     var oddSeq = baseEven + 1;
-    props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(oddSeq));
+    // Tulis timestamp terlebih dulu agar pembaca yang melihat seq ganjil selalu memiliki ts yang valid
     props.setProperty(DATA_WRITE_TS_PROP_KEY, String(Date.now()));
+    try {
+      props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(oddSeq));
+    } catch (eSeq) {
+      try { props.deleteProperty(DATA_WRITE_TS_PROP_KEY); } catch (eCleanTs) {}
+      throw eSeq;
+    }
     return oddSeq;
   } catch (e) {
     console.error("Gagal menandai awal mutasi seqlock: " + e);
@@ -5836,12 +5863,17 @@ function beginDataMutation_() {
 function endDataMutation_(oddSeq) {
   try {
     var props = PropertiesService.getScriptProperties();
-    var targetEven = (typeof oddSeq === "number" && oddSeq >= 1 && oddSeq % 2 === 1)
-      ? oddSeq + 1
-      : (function() {
-        var s = getDataWriteSeqState_().seq;
-        return (s % 2 === 1) ? s + 1 : s;
-      })();
+    var targetEven;
+    if (typeof oddSeq === "number" && oddSeq >= 1 && oddSeq % 2 === 1) {
+      targetEven = oddSeq + 1;
+    } else {
+      var st = getDataWriteSeqState_();
+      if (st.error) {
+        console.error("Gagal menutup penanda mutasi seqlock: status tidak dapat dibaca.");
+        return -1;
+      }
+      targetEven = (st.seq % 2 === 1) ? st.seq + 1 : st.seq;
+    }
     props.setProperty(DATA_WRITE_SEQ_PROP_KEY, String(targetEven));
     props.deleteProperty(DATA_WRITE_TS_PROP_KEY);
     return targetEven;
@@ -6310,12 +6342,12 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
   var startWriteState = getDataWriteSeqState_();
   var startVersion = getDataVersion_();
   var cacheKey = getAllDataCacheKey_(effectiveFilter, effectiveIncludeAll, startVersion);
-  if (!startWriteState.inProgress) {
+  if (!startWriteState.inProgress && !startWriteState.error) {
     try {
       var cachedJson = readChunkedAllDataCache_(CacheService.getScriptCache(), cacheKey);
       if (cachedJson) {
         var checkWriteAfterCache = getDataWriteSeqState_();
-        if (!checkWriteAfterCache.inProgress && checkWriteAfterCache.seq === startWriteState.seq) {
+        if (!checkWriteAfterCache.error && !checkWriteAfterCache.inProgress && checkWriteAfterCache.seq === startWriteState.seq) {
           return finalizeAllDataForSession_(JSON.parse(cachedJson), session);
         }
       }
@@ -6449,13 +6481,15 @@ function ambilSemuaData(periodeFilter, session, includeAllHistory, _retryAttempt
   var endWriteState = getDataWriteSeqState_();
   var endVersion = getDataVersion_();
   var snapshotUnstable = (
+    startWriteState.error ||
+    endWriteState.error ||
     startWriteState.inProgress ||
     endWriteState.inProgress ||
     endWriteState.seq !== startWriteState.seq ||
     endVersion !== startVersion
   );
   if (snapshotUnstable && retryAttempt < 2) {
-    if (endWriteState.inProgress && typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
+    if ((endWriteState.inProgress || endWriteState.error) && typeof Utilities !== "undefined" && typeof Utilities.sleep === "function") {
       try { Utilities.sleep(150); } catch (eSleepEnd) {}
     }
     return ambilSemuaData(periodeFilter, session, includeAllHistory, retryAttempt + 1);

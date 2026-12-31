@@ -3166,22 +3166,31 @@ function deleteCustomerApi(data) {
   // Hapus foto Drive HANYA setelah seluruh penghapusan sheet & flush berhasil
   var photoDeleteWarning = "";
   var photoDeleteError = "";
+  var photoQueueFailed = false;
   if (deleted && oldFotoRef && typeof hapusFotoMeterDrive_ === "function") {
     try {
       var delPhotoRes = hapusFotoMeterDrive_(oldFotoRef);
       if (!delPhotoRes || delPhotoRes.ok === false) {
         photoDeleteError = (delPhotoRes && delPhotoRes.error) || "Gagal menghapus foto lama dari Drive.";
-        photoDeleteWarning = "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+        var delQueuedOk = false;
         if (typeof enqueueFailedPhotoCleanup_ === "function") {
-          enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
+          delQueuedOk = !!enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
         }
+        photoQueueFailed = !delQueuedOk;
+        photoDeleteWarning = delQueuedOk
+          ? "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan."
+          : "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan gagal masuk antrean pembersihan. Hapus manual dari Drive atau periksa ScriptProperties.";
       }
     } catch (eDelFoto) {
       photoDeleteError = String((eDelFoto && eDelFoto.message) || eDelFoto);
-      photoDeleteWarning = "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan.";
+      var delQueuedOkCatch = false;
       if (typeof enqueueFailedPhotoCleanup_ === "function") {
-        enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
+        delQueuedOkCatch = !!enqueueFailedPhotoCleanup_(oldFotoRef, id, "deleteCustomer", photoDeleteError);
       }
+      photoQueueFailed = !delQueuedOkCatch;
+      photoDeleteWarning = delQueuedOkCatch
+        ? "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan telah masuk antrean pembersihan."
+        : "Pelanggan berhasil dihapus, tetapi foto meter gagal dihapus dari Drive dan gagal masuk antrean pembersihan. Hapus manual dari Drive atau periksa ScriptProperties.";
     }
   }
 
@@ -3189,6 +3198,9 @@ function deleteCustomerApi(data) {
   if (photoDeleteError) {
     delAuditMeta.photoDeleteFailed = true;
     delAuditMeta.photoDeleteError = photoDeleteError;
+    if (photoQueueFailed) {
+      delAuditMeta.photoQueueFailed = true;
+    }
   }
   var delResponse = {
     success: true,
@@ -3206,6 +3218,9 @@ function deleteCustomerApi(data) {
   };
   if (photoDeleteWarning) {
     delResponse.photoDeleteWarning = photoDeleteWarning;
+    if (photoQueueFailed) {
+      delResponse.photoQueueError = true;
+    }
   }
   return delResponse;
 }

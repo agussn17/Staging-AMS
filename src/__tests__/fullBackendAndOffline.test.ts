@@ -2106,8 +2106,8 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(resetNoRiw.success).toBe(false);
     expect(resetNoRiw.code).toBe('MISSING_RIWAYAT_SHEET');
 
-    // RESET-02: hapusFotoMeterDrive_ gagal ({ ok: false }) -> photoDeleteWarning & antrean AIR_PHOTO_CLEANUP_QUEUE
-    props.deleteProperty('AIR_PHOTO_CLEANUP_QUEUE');
+    // RESET-02: hapusFotoMeterDrive_ gagal ({ ok: false }) -> photoDeleteWarning & antrean chunked AIR_PHOTO_CLEANUP_*
+    env.ctx.writePhotoCleanupChunks_(props, []);
     const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
     env.ctx.hapusFotoMeterDrive_ = () => ({ ok: false, fileId: 'mock', error: 'Drive timeout reset' });
     const resetPhotoFail = env.invokePost('resetMeter', {
@@ -2120,7 +2120,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
     expect(resetPhotoFail.success).toBe(true);
     expect(resetPhotoFail.photoDeleteWarning).toBeTruthy();
-    const qAfterReset = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    const qAfterReset = env.ctx.readPhotoCleanupQueue_(props);
     expect(qAfterReset.some((item: any) => item.source === 'resetMeter' && item.customerId === 'G002')).toBe(true);
 
     // DELETE-02: deleteCustomerApi gagal saat menghapus INPUT METER -> rollback DATA PELANGGAN & foto tidak dihapus
@@ -2159,7 +2159,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
     expect(delPhotoFail.success).toBe(true);
     expect(delPhotoFail.photoDeleteWarning).toBeTruthy();
-    const qAfterDel = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    const qAfterDel = env.ctx.readPhotoCleanupQueue_(props);
     expect(qAfterDel.some((item: any) => item.source === 'deleteCustomer' && item.customerId === 'G002')).toBe(true);
 
     // Tutup periode (AUDIT-05)
@@ -2256,7 +2256,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     // ------------------------------------------------------------------
     // AUDIT-RETRY-01: Worker retry antrean foto (sukses dihapus, gagal dipertahankan + attempts naik, dipanggil backup harian)
     // ------------------------------------------------------------------
-    props.deleteProperty('AIR_PHOTO_CLEANUP_QUEUE');
+    env.ctx.writePhotoCleanupChunks_(props, []);
     expect(env.ctx.enqueueFailedPhotoCleanup_('https://drive.google.com/file/d/FILE_OK_1/view', 'C001', 'deleteCustomer', 'Timeout')).toBe(true);
     expect(env.ctx.enqueueFailedPhotoCleanup_('https://drive.google.com/file/d/FILE_FAIL_2/view', 'C002', 'resetMeter', 'Permission denied')).toBe(true);
 
@@ -2270,7 +2270,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(retrySummary.deletedCount).toBe(1);
     expect(retrySummary.remainingCount).toBe(1);
 
-    const remainingPhotos = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE') || '[]'));
+    const remainingPhotos = env.ctx.readPhotoCleanupQueue_(props);
     expect(remainingPhotos.length).toBe(1);
     expect(remainingPhotos[0].customerId).toBe('C002');
     expect(remainingPhotos[0].attempts).toBe(1);
@@ -2284,6 +2284,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(dailyRes.success).toBe(true);
     expect(dailyRes.photoCleanup.deletedCount).toBe(1);
     expect(dailyRes.photoCleanup.remainingCount).toBe(0);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_INDEX')).toBeNull();
     expect(props.getProperty('AIR_PHOTO_CLEANUP_QUEUE')).toBeNull();
 
     // ------------------------------------------------------------------
@@ -2498,6 +2499,166 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
 
     // Foto tidak dihapus saat rollback
     expect(trashedOnRollback).toEqual([]);
+  });
+
+  it('21. Fault-Injection Commit b74e5e92 (PHOTO-QUEUE-01 Chunked Outbox & Overflow, PHOTO-QUEUE-02 Karantina, Warning Jujur)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const { token: petugasToken } = env.loginAs('petugas1', 'PetugasPass#123');
+    const activePeriode = 'Desember 2026';
+    const props = env.ctx.PropertiesService.getScriptProperties();
+
+    env.ctx.writePhotoCleanupChunks_(props, []);
+    props.deleteProperty('AIR_PHOTO_CLEANUP_OVERFLOW');
+    props.deleteProperty('AIR_PHOTO_CLEANUP_QUARANTINE');
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-01a: Chunking melewati 7000 byte & 50 item tanpa kehilangan fotoRef
+    // ------------------------------------------------------------------
+    const totalChunkItems = 60;
+    for (let i = 0; i < totalChunkItems; i++) {
+      const ref = `https://drive.google.com/file/d/PHOTO_CHUNK_ITEM_${String(i).padStart(3, '0')}/view`;
+      const ok = env.ctx.enqueueFailedPhotoCleanup_(ref, `P${i}`, 'deleteCustomer', 'Drive timeout simulasi ukuran panjang ' + 'X'.repeat(60));
+      expect(ok).toBe(true);
+    }
+    const photoChunkKeys: string[] = JSON.parse(String(props.getProperty('AIR_PHOTO_CLEANUP_INDEX') || '[]'));
+    expect(photoChunkKeys.length).toBeGreaterThanOrEqual(2);
+    for (const k of photoChunkKeys) {
+      expect(Buffer.byteLength(String(props.getProperty(k) || ''), 'utf8')).toBeLessThanOrEqual(7000);
+    }
+    expect(env.ctx.readPhotoCleanupQueue_(props).length).toBe(totalChunkItems);
+
+    // Duplikat fotoRef yang sama tidak menambah baris baru
+    expect(env.ctx.enqueueFailedPhotoCleanup_('https://drive.google.com/file/d/PHOTO_CHUNK_ITEM_000/view', 'P0', 'deleteCustomer', 'Dup')).toBe(true);
+    expect(env.ctx.readPhotoCleanupQueue_(props).length).toBe(totalChunkItems);
+
+    // Copy-on-write: jika setProperty gagal saat enqueue baru, seluruh 60 item lama tetap utuh & overflow menyimpan lastFotoRef
+    const origGetProps = env.ctx.PropertiesService.getScriptProperties;
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k.startsWith('AIR_PHOTO_CLEANUP_C_') || k === 'AIR_PHOTO_CLEANUP_INDEX') {
+            throw new Error('Quota chunk foto habis');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    const failEnqueueRef = 'https://drive.google.com/file/d/PHOTO_STORAGE_FAIL_999/view';
+    const failEnqueueOk = env.ctx.enqueueFailedPhotoCleanup_(failEnqueueRef, 'P999', 'deleteCustomer', 'Drive down');
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    expect(failEnqueueOk).toBe(false);
+    expect(env.ctx.readPhotoCleanupQueue_(props).length).toBe(totalChunkItems);
+
+    const ovAfterFail = env.ctx.readPhotoCleanupOverflow_(props);
+    expect(ovAfterFail).toBeTruthy();
+    expect(ovAfterFail.count).toBe(1);
+    expect(ovAfterFail.reason).toBe('STORAGE_ERROR');
+    expect(ovAfterFail.lastFotoRef).toBe(failEnqueueRef);
+    expect(Array.isArray(ovAfterFail.refs)).toBe(true);
+    expect(ovAfterFail.refs[0].fotoRef).toBe(failEnqueueRef);
+
+    // Proses seluruh 60 item sampai habis -> AIR_PHOTO_CLEANUP_OVERFLOW TIDAK BOLEH terhapus otomatis!
+    const deletedRefs: string[] = [];
+    const origHapusFoto = env.ctx.hapusFotoMeterDrive_;
+    env.ctx.hapusFotoMeterDrive_ = (ref: string) => {
+      deletedRefs.push(String(ref));
+      return { ok: true, fileId: String(ref), error: '' };
+    };
+    const drain1 = env.ctx.processFailedPhotoCleanupQueue_(50);
+    expect(drain1.deletedCount).toBe(50);
+    expect(drain1.remainingCount).toBe(10);
+    const drain2 = env.ctx.processFailedPhotoCleanupQueue_(50);
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+    expect(drain2.deletedCount).toBe(10);
+    expect(drain2.remainingCount).toBe(0);
+    expect(deletedRefs.length).toBe(totalChunkItems);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_INDEX')).toBeNull();
+    expect(drain2.overflowCount).toBe(1);
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_OVERFLOW')).not.toBeNull();
+    expect(env.ctx.readPhotoCleanupOverflow_(props).lastFotoRef).toBe(failEnqueueRef);
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-01b: Caller deleteCustomer & resetMeter jujur saat enqueue gagal
+    // ------------------------------------------------------------------
+    expect(env.invokePost('addCustomer', { id: 'PQ01', nama: 'Warga Foto Overflow', meterAwal: 10, tunggakan: 0 }, adminToken).success).toBe(true);
+    expect(env.invokePost('saveMeter', { id: 'PQ01', meterKini: 20, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-PQ01-1' }, petugasToken).success).toBe(true);
+
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: false, fileId: 'PQ01', error: 'Drive offline' });
+    env.ctx.PropertiesService.getScriptProperties = () => {
+      const p = origGetProps();
+      return {
+        ...p,
+        setProperty: (k: string, v: string) => {
+          if (k.startsWith('AIR_PHOTO_CLEANUP_C_') || k === 'AIR_PHOTO_CLEANUP_INDEX') {
+            throw new Error('Quota ScriptProperties penuh');
+          }
+          return p.setProperty(k, v);
+        }
+      };
+    };
+    const rstQueueFail = env.invokePost('resetMeter', {
+      id: 'PQ01',
+      actionId: 'RST-PQ01-QFAIL',
+      periode: activePeriode,
+      expectedMeterKini: 20,
+      alasan: 'Uji warning jujur reset meter saat antrean foto gagal'
+    }, adminToken);
+    expect(rstQueueFail.success).toBe(true);
+    expect(rstQueueFail.photoQueueError).toBe(true);
+    expect(String(rstQueueFail.photoDeleteWarning)).toContain('gagal masuk antrean pembersihan');
+    expect(String(rstQueueFail.photoDeleteWarning)).not.toContain('telah masuk antrean');
+
+    expect(env.invokePost('saveMeter', { id: 'PQ01', meterKini: 22, periode: activePeriode, fotoMeter: VALID_PNG_DATA_URL, actionId: 'MTR-PQ01-2' }, petugasToken).success).toBe(true);
+    const delQueueFail = env.invokePost('deleteCustomer', {
+      id: 'PQ01',
+      force: true,
+      alasan: 'Uji warning jujur hapus pelanggan saat antrean foto gagal'
+    }, adminToken);
+    env.ctx.PropertiesService.getScriptProperties = origGetProps;
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(delQueueFail.success).toBe(true);
+    expect(delQueueFail.photoQueueError).toBe(true);
+    expect(String(delQueueFail.photoDeleteWarning)).toContain('gagal masuk antrean pembersihan');
+    expect(String(delQueueFail.photoDeleteWarning)).not.toContain('telah masuk antrean');
+
+    // ------------------------------------------------------------------
+    // PHOTO-QUEUE-02: Item invalid tanpa fotoRef & null dikarantina (tidak dibuang diam-diam)
+    // ------------------------------------------------------------------
+    env.ctx.writePhotoCleanupChunks_(props, []);
+    props.deleteProperty('AIR_PHOTO_CLEANUP_QUARANTINE');
+    props.setProperty('AIR_PHOTO_CLEANUP_QUEUE', JSON.stringify([
+      { fotoRef: 'https://drive.google.com/file/d/VALID_MIX_1/view', customerId: 'MIX1', source: 'resetMeter', attempts: 0 },
+      { customerId: 'BAD_NO_REF', source: 'deleteCustomer', error: 'Rusak tanpa fotoRef' },
+      null
+    ]));
+    env.ctx.hapusFotoMeterDrive_ = () => ({ ok: true, fileId: 'VALID_MIX_1', error: '' });
+    const mixSummary = env.ctx.processFailedPhotoCleanupQueue_(10);
+    env.ctx.hapusFotoMeterDrive_ = origHapusFoto;
+
+    expect(mixSummary.processed).toBe(1);
+    expect(mixSummary.deletedCount).toBe(1);
+    expect(mixSummary.remainingCount).toBe(0);
+    expect(mixSummary.quarantinedCount).toBe(2);
+    expect(mixSummary.errors.some((e: string) => e.includes('dikarantina'))).toBe(true);
+
+    const quarantined = env.ctx.readPhotoCleanupQuarantine_(props);
+    expect(quarantined.length).toBe(2);
+    expect(quarantined[0].reason).toBe('MISSING_FOTO_REF');
+    expect(quarantined[1].reason).toBe('MISSING_FOTO_REF');
+    // Karantina & overflow tetap bertahan walau antrean utama sudah kosong
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_QUARANTINE')).not.toBeNull();
+    expect(props.getProperty('AIR_PHOTO_CLEANUP_OVERFLOW')).not.toBeNull();
+
+    // Wrapper menu prosesAntreanFotoGagalHapus melaporkan karantina & overflow
+    const menuRes = env.ctx.prosesAntreanFotoGagalHapus();
+    expect(menuRes.quarantinedCount).toBe(2);
+    expect(menuRes.overflowCount).toBeGreaterThanOrEqual(3);
+    expect(String(menuRes.message)).toContain('dikarantina: 2');
+    expect(String(menuRes.message)).toContain('overflow perlu ditinjau');
   });
 });
 

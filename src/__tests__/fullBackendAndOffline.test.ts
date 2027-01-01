@@ -49,6 +49,17 @@ function createBootstrappedEnv(): GasMockEnv {
 }
 
 describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/Code)', () => {
+  // Fixture memakai periode Desember 2026, jadi jam tes dikunci agar hasil tidak berubah mengikuti tanggal hari ini.
+  // toFake: ['Date'] menjaga timer/promise nyata tetap berjalan; shouldAdvanceTime menjaga TTL dan timeout tetap maju.
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true });
+    vi.setSystemTime(new Date('2026-12-15T12:00:00+07:00'));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('1. Setup 10 Sheet & Rumus (Setup.gs): membuat 10 sheet lengkap tanpa #ERROR!', () => {
     const env = createGasMockRuntime();
     env.ctx.setupSemuaSheet();

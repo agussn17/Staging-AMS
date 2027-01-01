@@ -2,7 +2,7 @@
 
 Aplikasi web (PWA) manajemen pencatatan meteran air, penagihan bulanan, kasir pembayaran, laporan keuangan multi-bulan (PDF & Excel), dan kwitansi digital yang terintegrasi dengan **Google Sheets, Google Drive, & Google Apps Script**.
 
-Dirancang responsif untuk **Desktop & Perangkat Mobile (HP Android/iOS)** dengan dukungan **Mode Offline (antrean otomatis & Service Worker `v8`)**, **Autentikasi Pengguna (PBKDF2-HMAC-SHA256 standar RFC 2898 di backend GAS & Web Crypto PBKDF2-HMAC-SHA256 `pbkdf2_v1` 100.000 iterasi di cache lokal)**, serta pembagian hak akses berbasis peran (**Admin**, **Petugas**, dan **Pencatat**).
+Dirancang responsif untuk **Desktop & Perangkat Mobile (HP Android/iOS)** dengan dukungan **Mode Offline (antrean otomatis & Service Worker `v10`)**, **Autentikasi Pengguna (PBKDF2-HMAC-SHA256 standar RFC 2898 di backend GAS & Web Crypto PBKDF2-HMAC-SHA256 `pbkdf2_v1` 100.000 iterasi di cache lokal)**, serta pembagian hak akses berbasis peran (**Admin**, **Petugas**, dan **Pencatat**).
 
 ---
 
@@ -13,7 +13,7 @@ Dirancang responsif untuk **Desktop & Perangkat Mobile (HP Android/iOS)** dengan
    - **Petugas**: Fokus pada operasional lapangan (catat meter, pembayaran & kwitansi per pelanggan, ajukan revisi meter/pembayaran, serta melihat Laporan Pemakaian tanpa metrik kas keseluruhan).
    - **Pencatat**: Khusus pencatatan meter lapangan dan pengajuan revisi meter, tanpa akses ke menu kas/pembayaran maupun pembacaan sheet `RIWAYAT PEMBAYARAN` di backend.
    - Password di-hash menggunakan **PBKDF2-HMAC-SHA256 standar RFC 2898 (`pbkdf2_rfc2898_sha256$`, 3.000 iterasi, salt dari `Utilities.getUuid()`)** pada backend GAS — dengan kompatibilitas verifikasi & *auto-upgrade* otomatis dari format lama (`pbkdf2_sha256$` / `sha256:`) saat login atau verifikasi reset — serta **Web Crypto PBKDF2-HMAC-SHA256 (`pbkdf2_v1`, 100.000 iterasi dengan salt acak 16-byte)** untuk cache lokal.
-   - Dilengkapi *rate-limiting* login bertingkat (per-user & global, terpisah dari re-autentikasi ganti password/reset), token sesi *fail-closed* dengan *rollback* indeks sesi dan *locking* `LockService` yang tidak melepas lock `doPost` secara prematur, validasi snapshot pengajuan revisi langsung dari server, pencatatan jejak audit (`AUDIT_LOG`), serta penyamaran kolom password `USERS` (`[REDACTED]`) pada setiap salinan backup Google Drive.
+   - Dilengkapi *rate-limiting* login bertingkat (per-user & global, terpisah dari re-autentikasi ganti password/reset) dengan validasi skema & batas semantik cache (`parseLoginFailStateJson_`, `parseGlobalLoginRateState_`) serta penanganan *fail-closed* `RATE_LIMIT_UNAVAILABLE` saat `CacheService`/lock gagal, validasi ketat `authVersion` (menolak nilai kosong/tidak valid/*unsafe integer*, dengan batas safe-integer pada `bumpUserAuthVersion_`), token sesi *fail-closed* dengan *rollback* indeks sesi dan *locking* `LockService` yang tidak melepas lock `doPost` secara prematur, validasi snapshot pengajuan revisi langsung dari server, pencatatan jejak audit (`AUDIT_LOG`), serta penyamaran kolom password `USERS` (`[REDACTED]`) pada setiap salinan backup Google Drive.
 
 2. **Pencatatan Meteran, Foto Bukti & Deteksi Anomali**
    - Input angka meter bulanan dengan kalkulasi otomatis pemakaian ($m^3$), biaya air, akumulasi tunggakan sebelumnya, dan total tagihan.
@@ -109,7 +109,7 @@ bun run lint
 bun run test
 bun run build
 ```
-Hasil build statis berada di folder `dist/`, siap di-deploy ke **Cloudflare Pages**, **Vercel**, **Netlify**, atau web server statis lainnya.
+Hasil build statis berada di folder `dist/`, siap di-deploy ke **Cloudflare Pages**, **Vercel**, **Netlify**, atau web server statis lainnya. Suite verifikasi otomatis (`npm test` / `bun run test`) saat ini mencakup **192 tes** (`fullBackendAndOffline.test.ts` — 31 tes integrasi backend GAS & 9 tes sinkronisasi offline, serta `coreLogic.test.ts` — 152 tes). Jam uji pada `Backend GAS Integration Suite` dikunci ke `2026-12-15T12:00:00+07:00` (`vi.useFakeTimers({ toFake: ['Date'], shouldAdvanceTime: true })` + `vi.setSystemTime`) agar selaras dengan fixture periode `Desember 2026` dan tidak bergantung pada tanggal sistem saat dijalankan.
 
 ---
 
@@ -118,14 +118,14 @@ Hasil build statis berada di folder `dist/`, siap di-deploy ke **Cloudflare Page
 Untuk menghubungkan aplikasi dengan Google Spreadsheet Anda secara online:
 
 1. Buat Google Spreadsheet baru (buka `sheets.new` di browser). **Wajib sebelum menjalankan setup:** buka **File** > **Setelan** (*Settings*) > **Bahasa/Wilayah** (*Locale*) lalu ubah ke **Indonesia** agar seluruh formula Google Sheets yang memakai pemisah argumen `;` (`IFERROR`, `SUMIF`, dsb.) tidak menghasilkan `#ERROR!`.
-   - *Catatan tarif:* nilai `tarif = 0` pada data meter/pelanggan akan otomatis memakai `tarifDefault` dari sheet `SETTING` untuk mencegah perhitungan tagihan nol akibat sel kosong atau nilai default awal.
+   - *Catatan tarif:* pada `revisiMeterPelanggan` (`Code.gs`), nilai `tarif = 0` numerik yang eksplisit pada baris `INPUT METER` tetap dipertahankan (`hasValidTarifSheet = true`), dan hanya sel kosong/tidak valid yang jatuh kembali ke `tarifDefault` dari sheet `SETTING`. Namun, pada jalur rekalkulasi saat ubah `tunggakan` di `updateCustomer` (`Api.gs`), nilai tarif `0` saat ini masih jatuh kembali ke `tarifDefault`.
 2. Klik menu **Ekstensi** > **Apps Script**.
 3. Buat 4 file skrip di editor Apps Script sesuai file di root project (`Setup.gs`, `Code.gs`, `Api.gs`, `Migrasi.gs`), atau salin langsung dari menu **Setting > Pengaturan Google Apps Script URL > Alat Setup & Developer > Lihat Kode Apps Script** di dalam aplikasi:
-   - **`Setup.gs`** — Inisialisasi otomatis ke-10 sheet (termasuk `USERS`, `AUDIT_LOG`, dan `PENGAJUAN_REVISI`) lengkap dengan proteksi *warning-only* idempoten tanpa menghapus data yang sudah ada.
+   - **`Setup.gs`** — Inisialisasi otomatis ke-10 sheet (termasuk `USERS`, `AUDIT_LOG`, dan `PENGAJUAN_REVISI`) lengkap dengan proteksi *warning-only* idempoten tanpa menghapus data yang sudah ada, serta helper peningkatan proteksi ketat (`applyRestrictedSheetProtectionDetailed_`, wrapper `applyRestrictedSheetProtection_`, dan `upgradeCoreSheetsToRestrictedProtection(ssOpt)`) dengan verifikasi ulang pasca-mutasi dan kode status eksplisit per sheet.
    - **`Code.gs`** — Menu kustom `💧 AIR System`, logika operasional Google Sheets, arsip/tutup periode, serta pembersihan retensi backup Drive otomatis.
-   - **`Api.gs`** — Endpoint `doGet` & `doPost` Web App dengan autentikasi login, token sesi *fail-closed*, hashing password (**PBKDF2-HMAC-SHA256 RFC 2898**), cache multi-kunci aman UTF-8, validasi snapshot revisi di server, dan sinkronisasi data.
+   - **`Api.gs`** — Endpoint `doGet` & `doPost` Web App dengan autentikasi login, token sesi *fail-closed* & validasi ketat `authVersion`, *rate-limiting* fail-closed (`RATE_LIMIT_UNAVAILABLE`), hashing password (**PBKDF2-HMAC-SHA256 RFC 2898**), cache multi-kunci aman UTF-8, validasi snapshot revisi di server, dan sinkronisasi data.
    - **`Migrasi.gs`** — Skrip migrasi skema V2 (`migrasiV2DryRun` & `migrasiV2`) untuk memperbarui spreadsheet versi lama secara aman sekaligus memastikan proteksi *warning-only* terpasang pada seluruh 10 sheet inti secara idempoten.
-4. Di editor Apps Script, pastikan **Locale** spreadsheet sudah **Indonesia**, pilih file `Setup.gs`, pilih fungsi **`setupSemuaSheet`** pada dropdown fungsi di bagian atas, lalu klik **Jalankan** (*Run*) dan berikan izin akses Spreadsheet & Drive. Untuk spreadsheet lama yang sudah terpasang, jalankan **`migrasiV2DryRun`** terlebih dahulu untuk simulasi lalu **`migrasiV2`** untuk menerapkan pembaruan skema & proteksi *warning-only*.
+4. Di editor Apps Script, pastikan **Locale** spreadsheet sudah **Indonesia**, pilih file `Setup.gs`, pilih fungsi **`setupSemuaSheet`** pada dropdown fungsi di bagian atas, lalu klik **Jalankan** (*Run*) dan berikan izin akses Spreadsheet & Drive. Untuk spreadsheet lama yang sudah terpasang, jalankan **`migrasiV2DryRun`** terlebih dahulu untuk simulasi lalu **`migrasiV2`** untuk menerapkan pembaruan skema & proteksi *warning-only*. Bila ingin meningkatkan proteksi seluruh 10 sheet inti dari *warning-only* ke *restricted*, jalankan fungsi **`upgradeCoreSheetsToRestrictedProtection`** di `Setup.gs`.
 5. Klik tombol **Terapkan** (*Deploy*) > **Penerapan baru** (*New deployment*) atau perbarui deployment aktif ke **"New version"** (*Versi baru*):
    - Jenis: **Aplikasi Web** (*Web app*)
    - Jalankan sebagai (*Execute as*): **Saya** (*Me*)

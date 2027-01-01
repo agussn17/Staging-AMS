@@ -1195,7 +1195,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     const b003Row = custRows.find((r: unknown[]) => String(r[0]) === 'B003');
     expect(Number(b003Row![3])).toBe(25000);
 
-    // 9. onEdit tetap membersihkan cache & menaikkan dataVersion walau tryLock mengembalikan false
+    // 9. SYNC-002: onEdit tidak membersihkan cache & menaikkan dataVersion secara non-atomik bila tryLock mengembalikan false
     const verBefore = env.ctx.getDataVersion_();
     const lockSvc = env.ctx.LockService;
     const origGetScriptLock = lockSvc.getScriptLock;
@@ -1206,7 +1206,7 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     });
     env.ctx.onEdit({});
     lockSvc.getScriptLock = origGetScriptLock;
-    expect(env.ctx.getDataVersion_()).toBeGreaterThan(verBefore);
+    expect(env.ctx.getDataVersion_()).toBe(verBefore);
 
     // 10. doPost mengembalikan retryable: false saat exception terjadi setelah mutasi dimulai
     const origAddCust = env.ctx.addCustomerApi;
@@ -4512,6 +4512,173 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
 
     env.ctx.Session = origSession;
     env.ctx.Logger = origLogger;
+  });
+
+  it('32. Tindak Lanjut 7 Laporan Audit (API-001, USER-001, AUTH-003, DR-005/006, AUDIT-002, AUDIT-PERF-001, SYNC-002, PHOTO-001)', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+
+    // API-001: payload UTF-8 > 8 MiB ditolak walau String.length < 8 MiB
+    const bigCjk = JSON.stringify({ action: 'ping', pad: 'あ'.repeat(3_000_000) });
+    expect(bigCjk.length).toBeLessThan(8 * 1024 * 1024);
+    expect(Buffer.byteLength(bigCjk, 'utf8')).toBeGreaterThan(8 * 1024 * 1024);
+    const overByteRes = JSON.parse(env.ctx.doPost({ postData: { contents: bigCjk } }).getContent());
+    expect(overByteRes.success).toBe(false);
+    expect(overByteRes.code).toBe('PAYLOAD_TOO_LARGE');
+
+    // USER-001: setelah U999 menjadi U1000 (bukan U000)
+    const shUsers = env.ss.getSheetByName('USERS')!;
+    shUsers.appendRow(['U999', 'batas999', env.ctx.hashPasswordGas('BatasPass#123'), 'petugas', 'Batas 999', '']);
+    const addedUser = env.invokePost('addUser', {
+      username: 'user1000',
+      password: 'User1000#Pass',
+      namaLengkap: 'User Seribu',
+      role: 'petugas'
+    }, adminToken);
+    expect(addedUser.success).toBe(true);
+    expect(addedUser.user.id).toBe('U1000');
+
+    // AUTH-003: jika deleteProperty gagal saat eviction (> 5 sesi), penerbitan sesi baru dibatalkan dan indeks tidak kehilangan sesi lama
+    const origPropsSvc = env.ctx.PropertiesService;
+    const realScriptProps = origPropsSvc.getScriptProperties();
+    const targetUser = { id: 'U999', username: 'batas999', role: 'petugas', namaLengkap: 'Batas 999' };
+    const createdTokens: string[] = [];
+    for (let i = 0; i < 5; i++) {
+      const t = env.ctx.createSessionToken(targetUser, true, 0);
+      expect(typeof t).toBe('string');
+      expect(t.length).toBeGreaterThan(0);
+      createdTokens.push(t);
+    }
+    const indexKey = env.ctx.getUserSessionIndexKey_('batas999');
+    const idxBefore = JSON.parse(realScriptProps.getProperty(indexKey) || '[]');
+    expect(idxBefore.length).toBe(5);
+    const origGetScriptProps = origPropsSvc.getScriptProperties;
+    let sixthToken: string | null = null;
+    try {
+      origPropsSvc.getScriptProperties = () => {
+        const p = origGetScriptProps();
+        return {
+          ...p,
+          deleteProperty: () => {
+            throw new Error('Simulasi deleteProperty gagal saat eviction');
+          }
+        };
+      };
+      sixthToken = env.ctx.createSessionToken(targetUser, true, 0);
+    } finally {
+      origPropsSvc.getScriptProperties = origGetScriptProps;
+    }
+    expect(sixthToken).toBe('');
+    const idxAfter = JSON.parse(origPropsSvc.getScriptProperties().getProperty(indexKey) || '[]');
+    expect(idxAfter.length).toBe(5);
+
+    // DR-005: bersihkanSheetUsersPadaBackup_ memverifikasi ulang seluruh kolom password adalah [REDACTED]
+    const origOpenById = env.ctx.SpreadsheetApp.openById;
+    env.ctx.SpreadsheetApp.openById = () => ({
+      getSheetByName: (name: string) => {
+        if (name !== 'USERS') return null;
+        return {
+          getLastRow: () => 2,
+          getRange: () => ({
+            setValues: () => {},
+            getValues: () => [['hash_masih_bocor']]
+          })
+        };
+      }
+    });
+    expect(() => env.ctx.bersihkanSheetUsersPadaBackup_({ getId: () => 'FAKE_BK_1' })).toThrow(/Verifikasi redaksi/);
+    env.ctx.SpreadsheetApp.openById = origOpenById;
+
+    // DR-005 (harian): backup copy ditrash jika redaksi gagal
+    let dailyTrashed = false;
+    const origMakeBackup = env.ctx.buatBackupSpreadsheet_;
+    const origRedactBackup = env.ctx.bersihkanSheetUsersPadaBackup_;
+    env.ctx.buatBackupSpreadsheet_ = () => ({
+      getId: () => 'DAILY_FAIL_COPY',
+      setTrashed: (v: boolean) => { dailyTrashed = v; }
+    });
+    env.ctx.bersihkanSheetUsersPadaBackup_ = () => {
+      throw new Error('Simulasi redaksi backup harian gagal');
+    };
+    expect(() => env.ctx.buatBackupHarianOtomatis()).toThrow(/redaksi backup harian gagal/);
+    expect(dailyTrashed).toBe(true);
+    env.ctx.buatBackupSpreadsheet_ = origMakeBackup;
+    env.ctx.bersihkanSheetUsersPadaBackup_ = origRedactBackup;
+
+    // DR-006: saat lock sibuk, status SKIPPED_LOCK_BUSY dicatat dan retry dijadwalkan
+    const origGetScriptLock = env.ctx.LockService.getScriptLock;
+    const origScriptApp = env.ctx.ScriptApp;
+    let retryTriggerCreated = false;
+    env.ctx.LockService.getScriptLock = () => ({
+      tryLock: () => false,
+      waitLock: () => { throw new Error('busy'); },
+      releaseLock: () => {}
+    });
+    env.ctx.ScriptApp = {
+      getProjectTriggers: () => [],
+      deleteTrigger: () => {},
+      newTrigger: (fnName: string) => ({
+        timeBased: () => ({
+          after: () => ({
+            create: () => {
+              if (fnName === 'retryBackupHarianOtomatis') retryTriggerCreated = true;
+            }
+          })
+        })
+      })
+    };
+    const busyBackupRes = env.ctx.buatBackupHarianOtomatis();
+    expect(busyBackupRes.success).toBe(false);
+    expect(busyBackupRes.retryScheduled).toBe(true);
+    expect(retryTriggerCreated).toBe(true);
+    const bkStatus = JSON.parse(env.properties.get('AIR_DAILY_BACKUP_STATUS_V1') || '{}');
+    expect(bkStatus.lastStatus).toBe('SKIPPED_LOCK_BUSY');
+
+    // SYNC-002: onEdit tidak menaikkan dataVersion saat ScriptLock sibuk
+    const verBeforeBusyEdit = env.ctx.getDataVersion_();
+    env.ctx.onEdit({});
+    expect(env.ctx.getDataVersion_()).toBe(verBeforeBusyEdit);
+
+    env.ctx.LockService.getScriptLock = origGetScriptLock;
+    env.ctx.ScriptApp = origScriptApp;
+
+    // AUDIT-002: flushPendingAuditLogsScheduled menguras antrean audit tanpa aksi tulis baru
+    const shAudit = env.ss.getSheetByName('AUDIT_LOG')!;
+    const rowsBeforeSchedFlush = shAudit.getLastRow();
+    env.ctx.enqueueFailedAuditLog_({
+      requestId: 'REQ-SCHED-AUDIT-1',
+      username: 'admin',
+      role: 'admin',
+      aksi: 'testScheduled',
+      entityType: 'SYSTEM',
+      entityId: 'SYS-1',
+      alasan: 'uji flush terjadwal'
+    }, '2026-12-15 12:00:00');
+    const schedRes = env.ctx.flushPendingAuditLogsScheduled();
+    expect(schedRes.success).toBe(true);
+    expect(schedRes.flushed).toBeGreaterThanOrEqual(1);
+    expect(shAudit.getLastRow()).toBe(rowsBeforeSchedFlush + 1);
+
+    // AUDIT-PERF-001: pembacaan chunked mengembalikan totalCount, offset, hasMore, dan availableActions akurat
+    const auditLogsRes = env.invokePost('getAuditLogs', { limit: 20, offset: 0 }, adminToken);
+    expect(auditLogsRes.success).toBe(true);
+    expect(auditLogsRes.totalCount).toBeGreaterThanOrEqual(1);
+    expect(auditLogsRes.availableActions).toContain('testScheduled');
+
+    // PHOTO-001: penempelan foto tertunda ditolak bila periode aktif telah berubah
+    env.invokePost('addCustomer', { id: 'P777', nama: 'Foto Periode', meterAwal: 10, tunggakan: 0 }, adminToken);
+    env.invokePost('saveMeter', { id: 'P777', meterKini: 20, periode: 'Desember 2026', actionId: 'MTR-P777-1' }, adminToken);
+    const wrongPeriodAttach = env.ctx.simpanLinkFotoMeterDeferred_(
+      'P777',
+      2,
+      20,
+      'https://drive.google.com/file/d/FAKE_PERIOD_PHOTO/view',
+      'AIR_SAVEMETER_MTR-P777-1',
+      'November 2026',
+      'MTR-P777-1'
+    );
+    expect(wrongPeriodAttach.ok).toBe(false);
+    expect(wrongPeriodAttach.reason).toBe('PERIOD_CHANGED');
   });
 });
 

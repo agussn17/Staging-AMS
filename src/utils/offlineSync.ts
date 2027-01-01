@@ -549,6 +549,9 @@ export interface OfflineServerResponseData {
   sisaTunggakan?: number;
   statusPembayaran?: string;
   photoWarning?: string;
+  auditWarning?: string;
+  auditQueueError?: boolean;
+  versionRefreshPending?: boolean;
 }
 
 export interface OfflineActionResult {
@@ -572,16 +575,89 @@ function extractServerResponseData(data: any): OfflineServerResponseData | undef
   if (typeof data.sisaTunggakan === 'number' && Number.isFinite(data.sisaTunggakan)) out.sisaTunggakan = data.sisaTunggakan;
   if (typeof data.statusPembayaran === 'string' && data.statusPembayaran.trim()) out.statusPembayaran = data.statusPembayaran.trim();
   if (typeof data.photoWarning === 'string' && data.photoWarning.trim()) out.photoWarning = data.photoWarning.trim();
+  if (typeof data.auditWarning === 'string' && data.auditWarning.trim()) out.auditWarning = data.auditWarning.trim();
+  if (data.auditQueueError === true) out.auditQueueError = true;
+  if (data.versionRefreshPending === true) out.versionRefreshPending = true;
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
 const OFFLINE_STORAGE_LOCK_NAME = 'air-offline-storage';
+const OFFLINE_LEASE_PREFIX = 'air_system_lock_lease_v1_';
+
+async function withLocalStorageLeaseLock<T>(
+  lockName: string,
+  ttlMs: number,
+  maxWaitMs: number,
+  fn: () => Promise<T>,
+  onBusyValue?: () => T
+): Promise<T> {
+  if (typeof localStorage === 'undefined') {
+    return fn();
+  }
+  const key = `${OFFLINE_LEASE_PREFIX}${lockName}`;
+  const owner = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const deadline = Date.now() + maxWaitMs;
+  let acquired = false;
+
+  while (Date.now() <= deadline) {
+    try {
+      const now = Date.now();
+      const raw = localStorage.getItem(key);
+      let canTake = !raw;
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          if (!parsed || typeof parsed.expiresAt !== 'number' || parsed.expiresAt <= now) {
+            canTake = true;
+          }
+        } catch {
+          canTake = true;
+        }
+      }
+      if (canTake) {
+        localStorage.setItem(key, JSON.stringify({ owner, expiresAt: now + ttlMs }));
+        const confirmRaw = localStorage.getItem(key);
+        if (confirmRaw) {
+          const confirmParsed = JSON.parse(confirmRaw);
+          if (confirmParsed && confirmParsed.owner === owner) {
+            acquired = true;
+            break;
+          }
+        }
+      }
+    } catch {
+      // Bila localStorage tidak bisa dipakai untuk lease, lanjutkan eksekusi aman tanpa macet.
+      return fn();
+    }
+    if (maxWaitMs <= 0 || Date.now() >= deadline) break;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+
+  if (!acquired) {
+    if (onBusyValue) return onBusyValue();
+    return fn();
+  }
+
+  try {
+    return await fn();
+  } finally {
+    try {
+      const currentRaw = localStorage.getItem(key);
+      if (currentRaw) {
+        const currentParsed = JSON.parse(currentRaw);
+        if (currentParsed && currentParsed.owner === owner) {
+          localStorage.removeItem(key);
+        }
+      }
+    } catch {}
+  }
+}
 
 async function withOfflineStorageLock<T>(fn: () => Promise<T>): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
     return navigator.locks.request(OFFLINE_STORAGE_LOCK_NAME, fn);
   }
-  return fn();
+  return withLocalStorageLeaseLock(OFFLINE_STORAGE_LOCK_NAME, 5000, 1500, fn);
 }
 
 export async function sendOrQueueActionWithResult(
@@ -859,11 +935,11 @@ export function flushOfflineActions(
   if (!hasPendingOfflineActions()) return Promise.resolve(0);
   if (activeFlush) return activeFlush;
   const run = () => flushQueue(webAppUrl, token);
-  // Web Locks: cegah dua tab mengirim antrean yang sama bersamaan (duplikasi).
+  // Web Locks: cegah dua tab mengirim antrean yang sama bersamaan; gunakan fallback lease localStorage jika Web Locks tidak tersedia (OFFLINE-001).
   const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
   const started: Promise<number> = locks && typeof locks.request === 'function'
     ? locks.request('air-offline-flush', run)
-    : run();
+    : withLocalStorageLeaseLock('air-offline-flush', 30_000, 0, run, () => 0);
   activeFlush = started.finally(() => {
     activeFlush = null;
   });

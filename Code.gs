@@ -1635,6 +1635,40 @@ function tulisAudit_(entry) {
   }
 }
 
+/**
+ * AUDIT-002: Worker terjadwal aman-lock untuk menguras antrean retry AUDIT_LOG
+ * walaupun tidak ada transaksi bisnis baru yang memanggil tulisAudit_().
+ */
+function flushPendingAuditLogsScheduled() {
+  var lock = LockService.getScriptLock();
+  var hasLock = false;
+  try {
+    hasLock = lock.tryLock(10000);
+    if (!hasLock) {
+      return { success: false, retryable: true, flushed: 0, message: "Server sibuk; flush antrean audit ditunda." };
+    }
+    var ss = SpreadsheetApp.getActiveSpreadsheet();
+    var sheet = ensureAuditLogSheet_(ss);
+    if (!sheet) {
+      return { success: false, retryable: true, flushed: 0, message: "Sheet AUDIT_LOG tidak tersedia." };
+    }
+    var flushed = flushPendingAuditLogs_(sheet);
+    var props = PropertiesService.getScriptProperties();
+    var remaining = 0;
+    try {
+      remaining = readPendingAuditLogsWithErrors_(props).items.length;
+    } catch (eRem) {}
+    return { success: true, flushed: flushed, remaining: remaining };
+  } catch (eSchedAudit) {
+    console.error("Gagal menjalankan flushPendingAuditLogsScheduled: " + eSchedAudit);
+    return { success: false, retryable: true, flushed: 0, message: String(eSchedAudit) };
+  } finally {
+    if (hasLock) {
+      try { lock.releaseLock(); } catch (eRelAudit) {}
+    }
+  }
+}
+
 function bukaAtauSetupSheetUsers() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetUsers = ss.getSheetByName("USERS");
@@ -1992,10 +2026,40 @@ function buatBackupSpreadsheet_(ss, backupName, category) {
   return sourceFile.makeCopy(backupName);
 }
 
-function simpanLinkFotoMeterDeferred_(idPelanggan, targetRowHint, expectedMeterKini, fotoUrl, saveMeterCacheKey) {
+function simpanLinkFotoMeterDeferred_(idPelanggan, targetRowHint, expectedMeterKini, fotoUrl, saveMeterCacheKey, expectedPeriodeOpt, expectedActionIdOpt) {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetInput = ss ? ss.getSheetByName("INPUT METER") : null;
   if (!sheetInput) return { ok: false, reason: "NO_SHEET" };
+
+  // PHOTO-001: pastikan periode aktif belum berubah sejak pencatatan meter (mis. akibat rollover saat upload foto).
+  if (expectedPeriodeOpt !== undefined && expectedPeriodeOpt !== null && String(expectedPeriodeOpt).trim() !== "") {
+    var sheetSetting = ss.getSheetByName("SETTING");
+    var curPeriodeRaw = sheetSetting ? sheetSetting.getRange("B3").getValue() : "";
+    var expectedKey = typeof periodToMonthKeySheet === "function"
+      ? periodToMonthKeySheet(formatPeriodeCode(expectedPeriodeOpt))
+      : String(expectedPeriodeOpt).trim().toLowerCase();
+    var currentKey = typeof periodToMonthKeySheet === "function"
+      ? periodToMonthKeySheet(formatPeriodeCode(curPeriodeRaw))
+      : String(curPeriodeRaw).trim().toLowerCase();
+    if (expectedKey && currentKey && expectedKey !== currentKey) {
+      return { ok: false, reason: "PERIOD_CHANGED" };
+    }
+  }
+
+  // PHOTO-001: bila cache saveMeter mencatat ID aksi berbeda untuk kunci yang sama, tolak penempelan foto.
+  var expectedActClean = String(expectedActionIdOpt || "").trim();
+  if (saveMeterCacheKey && expectedActClean) {
+    try {
+      var cacheCheck = CacheService.getScriptCache();
+      var rawCheck = cacheCheck.get(saveMeterCacheKey);
+      if (rawCheck) {
+        var parsedCheck = JSON.parse(rawCheck);
+        if (parsedCheck && parsedCheck.actionId && String(parsedCheck.actionId).trim() !== expectedActClean) {
+          return { ok: false, reason: "ACTION_CHANGED" };
+        }
+      }
+    } catch (eChkCache) {}
+  }
 
   var targetUpper = String(idPelanggan || "").trim().toUpperCase();
   var matchedRow = -1;
@@ -2496,7 +2560,8 @@ function catatMeterPelanggan(idPelanggan, meterKini, petugas, fotoMeter, konfirm
         periodeAktif: periodeAktif,
         targetRow: targetRow,
         meterKini: meterKini,
-        saveMeterCacheKey: saveMeterCacheKey
+        saveMeterCacheKey: saveMeterCacheKey,
+        actionId: requestKey
       };
     } else {
       fotoUrl = simpanFotoMeterKeDrive(idPelanggan, nama, periodeAktif, "", validatedPhoto);
@@ -5262,8 +5327,9 @@ function eksekusiTutupPeriode(expectedPeriod, requestedPeriod, fromApi) {
   if (typeof DriveApp !== "undefined" && ss.getId) {
     var rolloverStamp = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyyMMdd-HHmmss");
     var rolloverBackupName = "BACKUP_TUTUP_PERIODE_" + currentPeriod.replace(/\s+/g, "_") + "_" + rolloverStamp;
+    var rolloverBackupFile = null;
     try {
-      var rolloverBackupFile = typeof buatBackupSpreadsheet_ === "function"
+      rolloverBackupFile = typeof buatBackupSpreadsheet_ === "function"
         ? buatBackupSpreadsheet_(ss, rolloverBackupName, "Tutup Periode")
         : DriveApp.getFileById(ss.getId()).makeCopy(rolloverBackupName);
       if (typeof bersihkanSheetUsersPadaBackup_ === "function") {
@@ -5273,6 +5339,10 @@ function eksekusiTutupPeriode(expectedPeriod, requestedPeriod, fromApi) {
         try { bersihkanBackupDriveLama_(); } catch (errRolloverCleanup) {}
       }
     } catch (errRolloverBackup) {
+      // DR-005: jangan tinggalkan salinan backup yang redaksinya gagal/belum terverifikasi.
+      if (rolloverBackupFile && typeof rolloverBackupFile.setTrashed === "function") {
+        try { rolloverBackupFile.setTrashed(true); } catch (eTrashRollover) {}
+      }
       throw new Error("Tutup periode dibatalkan karena gagal membuat backup otomatis sebelum reset periode: " + errRolloverBackup);
     }
   }
@@ -5547,16 +5617,43 @@ function dialogRevisiMeter() {
     return;
   }
   try {
-    var r = revisiMeterPelanggan(id, mBaru, alasan, "Admin Sheet", undefined, "", undefined, false);
+    // CONC-002: gunakan actionId stabil untuk retry revisi meter identik melalui menu Spreadsheet.
+    var userPropsRev = PropertiesService.getUserProperties();
+    var revPendingKey = "AIR_MENU_PENDING_REV_V1";
+    var revActionId = "";
+    try {
+      var rawPendingRev = userPropsRev ? userPropsRev.getProperty(revPendingKey) : "";
+      if (rawPendingRev) {
+        var parsedRev = JSON.parse(rawPendingRev);
+        if (parsedRev && parsedRev.id === id && Number(parsedRev.mBaru) === mBaru && parsedRev.alasan === alasan && parsedRev.actionId) {
+          revActionId = String(parsedRev.actionId);
+        }
+      }
+    } catch (eReadPendRev) {}
+    if (!revActionId) {
+      revActionId = "MENU-REV-" + Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyyMMdd-HHmmss") + "-" + Utilities.getUuid().slice(0, 8);
+      try {
+        if (userPropsRev) userPropsRev.setProperty(revPendingKey, JSON.stringify({ id: id, mBaru: mBaru, alasan: alasan, actionId: revActionId }));
+      } catch (eWritePendRev) {}
+    }
+
+    var r = revisiMeterPelanggan(id, mBaru, alasan, "Admin Sheet", undefined, revActionId, undefined, false);
     if (r && r.code === "LONJAKAN") {
       var confirmRevSpike = ui.alert("⚠️ Konfirmasi Lonjakan Pemakaian", r.message + "\n\nTetap simpan revisi meter ini?", ui.ButtonSet.YES_NO);
-      if (confirmRevSpike !== ui.Button.YES) return;
-      r = revisiMeterPelanggan(id, mBaru, alasan, "Admin Sheet", undefined, "", undefined, true);
+      if (confirmRevSpike !== ui.Button.YES) {
+        try { if (userPropsRev) userPropsRev.deleteProperty(revPendingKey); } catch (eClrRevCancel) {}
+        return;
+      }
+      r = revisiMeterPelanggan(id, mBaru, alasan, "Admin Sheet", undefined, revActionId, undefined, true);
     }
     if (r && r.success === false) {
+      if (r.retryable !== true) {
+        try { if (userPropsRev) userPropsRev.deleteProperty(revPendingKey); } catch (eClrRevErr) {}
+      }
       ui.alert("❌ Gagal", r.message, ui.ButtonSet.OK);
       return;
     }
+    try { if (userPropsRev) userPropsRev.deleteProperty(revPendingKey); } catch (eClrRevOk) {}
     tulisAudit_({
       username: "sheet-owner",
       role: "admin",
@@ -5644,11 +5741,35 @@ function dialogPembayaran() {
     return;
   }
   try {
-    var r = prosesPembayaran(id, bayar, "Tunai", "Admin Kasir", "Pembayaran via menu", "", "", false, "sheet-owner");
+    // CONC-001: gunakan noTransaksi stabil agar retry menu pembayaran identik dikenali idempoten oleh server.
+    var userPropsPay = PropertiesService.getUserProperties();
+    var payPendingKey = "AIR_MENU_PENDING_PAY_V1";
+    var menuNoTransaksi = "";
+    try {
+      var rawPendingPay = userPropsPay ? userPropsPay.getProperty(payPendingKey) : "";
+      if (rawPendingPay) {
+        var parsedPay = JSON.parse(rawPendingPay);
+        if (parsedPay && parsedPay.id === id && Number(parsedPay.bayar) === bayar && parsedPay.noTransaksi) {
+          menuNoTransaksi = String(parsedPay.noTransaksi);
+        }
+      }
+    } catch (eReadPendPay) {}
+    if (!menuNoTransaksi) {
+      menuNoTransaksi = "TRX-MENU-" + Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyyMMdd-HHmmss") + "-" + Utilities.getUuid().slice(0, 8);
+      try {
+        if (userPropsPay) userPropsPay.setProperty(payPendingKey, JSON.stringify({ id: id, bayar: bayar, noTransaksi: menuNoTransaksi }));
+      } catch (eWritePendPay) {}
+    }
+
+    var r = prosesPembayaran(id, bayar, "Tunai", "Admin Kasir", "Pembayaran via menu", menuNoTransaksi, "", false, "sheet-owner");
     if (r && r.success === false) {
+      if (r.retryable !== true) {
+        try { if (userPropsPay) userPropsPay.deleteProperty(payPendingKey); } catch (eClrPayErr) {}
+      }
       ui.alert("❌ Gagal", r.message, ui.ButtonSet.OK);
       return;
     }
+    try { if (userPropsPay) userPropsPay.deleteProperty(payPendingKey); } catch (eClrPayOk) {}
     if (!r.alreadyProcessed) {
       tulisAudit_({
         username: "sheet-owner",
@@ -6014,24 +6135,114 @@ function resetSemuaDataOperasional_(ss, options) {
  * AMS-09: Backup harian otomatis ke Google Drive (tanpa password pengguna).
  * Jalankan pasangTriggerBackupHarian() sekali dari editor Apps Script untuk mengaktifkan jadwal harian.
  */
-function buatBackupHarianOtomatis() {
+var DAILY_BACKUP_STATUS_PROP_KEY = "AIR_DAILY_BACKUP_STATUS_V1";
+var DAILY_BACKUP_MAX_RETRIES_PER_DAY = 3;
+
+function readDailyBackupStatus_() {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var raw = props ? props.getProperty(DAILY_BACKUP_STATUS_PROP_KEY) : "";
+    if (!raw) return {};
+    var parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (eReadBkSt) {
+    return {};
+  }
+}
+
+function writeDailyBackupStatus_(statusObj) {
+  try {
+    var props = PropertiesService.getScriptProperties();
+    if (props) props.setProperty(DAILY_BACKUP_STATUS_PROP_KEY, JSON.stringify(statusObj || {}));
+  } catch (eWriteBkSt) {}
+}
+
+function clearDailyBackupRetryTriggers_() {
+  try {
+    var triggers = ScriptApp.getProjectTriggers();
+    for (var i = 0; i < triggers.length; i++) {
+      if (triggers[i].getHandlerFunction() === "retryBackupHarianOtomatis") {
+        ScriptApp.deleteTrigger(triggers[i]);
+      }
+    }
+  } catch (eClrTrig) {}
+}
+
+function scheduleDailyBackupRetry_(todayKey, currentRetryCount) {
+  if (currentRetryCount >= DAILY_BACKUP_MAX_RETRIES_PER_DAY) return false;
+  try {
+    clearDailyBackupRetryTriggers_();
+    ScriptApp.newTrigger("retryBackupHarianOtomatis")
+      .timeBased()
+      .after(5 * 60 * 1000)
+      .create();
+    return true;
+  } catch (eSchedRetry) {
+    console.error("Gagal menjadwalkan retry backup harian: " + eSchedRetry);
+    return false;
+  }
+}
+
+function retryBackupHarianOtomatis() {
+  return buatBackupHarianOtomatis({ isRetry: true });
+}
+
+function buatBackupHarianOtomatis(opts) {
+  var isRetry = Boolean(opts && opts.isRetry === true);
+  var now = new Date();
+  var nowIso = Utilities.formatDate(now, "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
+  var todayKey = nowIso.slice(0, 10);
+  var prevStatus = readDailyBackupStatus_();
+
+  if (isRetry && prevStatus.lastSuccessDate === todayKey) {
+    clearDailyBackupRetryTriggers_();
+    return {
+      success: true,
+      alreadyCompletedToday: true,
+      backupId: prevStatus.lastBackupId || "",
+      backupName: prevStatus.lastBackupName || ""
+    };
+  }
+
   var lock = LockService.getScriptLock();
   var hasLock = false;
+  var backupFile = null;
+  var retryCount = prevStatus.retryDate === todayKey ? (Number(prevStatus.retryCount) || 0) : 0;
+
   try {
     hasLock = lock.tryLock(15000);
     if (!hasLock) {
+      var scheduled = scheduleDailyBackupRetry_(todayKey, retryCount);
+      var nextRetryCount = scheduled ? retryCount + 1 : retryCount;
+      writeDailyBackupStatus_({
+        lastAttemptAt: nowIso,
+        lastStatus: "SKIPPED_LOCK_BUSY",
+        lastSuccessAt: prevStatus.lastSuccessAt || "",
+        lastSuccessDate: prevStatus.lastSuccessDate || "",
+        lastBackupId: prevStatus.lastBackupId || "",
+        lastBackupName: prevStatus.lastBackupName || "",
+        lastFailureAt: nowIso,
+        lastError: "Lock sibuk saat backup harian.",
+        retryDate: todayKey,
+        retryCount: nextRetryCount,
+        retryScheduled: scheduled
+      });
       console.warn("Backup harian dilewati karena server sedang sibuk memproses transaksi.");
       return {
         success: false,
         retryable: true,
-        message: "Backup harian ditunda karena server sedang sibuk."
+        retryScheduled: scheduled,
+        message: scheduled
+          ? "Backup harian ditunda karena server sedang sibuk dan dijadwalkan ulang 5 menit lagi."
+          : "Backup harian ditunda karena server sedang sibuk."
       };
     }
+
     var ss = SpreadsheetApp.getActiveSpreadsheet();
     if (!ss) throw new Error("Spreadsheet aktif tidak ditemukan.");
-    var stamp = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyyMMdd-HHmmss");
+    var stamp = Utilities.formatDate(now, "Asia/Jakarta", "yyyyMMdd-HHmmss");
     var backupName = "BACKUP_HARIAN_AMS_" + stamp;
-    var backupFile = typeof buatBackupSpreadsheet_ === "function"
+    backupFile = typeof buatBackupSpreadsheet_ === "function"
       ? buatBackupSpreadsheet_(ss, backupName, "Harian")
       : DriveApp.getFileById(ss.getId()).makeCopy(backupName);
     if (typeof bersihkanSheetUsersPadaBackup_ === "function") {
@@ -6048,12 +6259,55 @@ function buatBackupHarianOtomatis() {
         console.error("Worker retry foto gagal hapus error: " + errPhotoRetry);
       }
     }
+    var auditFlushed = 0;
+    try {
+      var auditSheet = ensureAuditLogSheet_(ss);
+      if (auditSheet && typeof flushPendingAuditLogs_ === "function") {
+        auditFlushed = flushPendingAuditLogs_(auditSheet);
+      }
+    } catch (errAuditFlushDaily) {
+      console.error("Worker flush audit harian error: " + errAuditFlushDaily);
+    }
+    clearDailyBackupRetryTriggers_();
+    writeDailyBackupStatus_({
+      lastAttemptAt: nowIso,
+      lastStatus: "VERIFIED",
+      lastSuccessAt: nowIso,
+      lastSuccessDate: todayKey,
+      lastBackupId: backupFile.getId(),
+      lastBackupName: backupName,
+      lastFailureAt: prevStatus.lastFailureAt || "",
+      lastError: "",
+      retryDate: todayKey,
+      retryCount: 0,
+      retryScheduled: false
+    });
     return {
       success: true,
       backupId: backupFile.getId(),
       backupName: backupName,
-      photoCleanup: photoCleanupSummary
+      photoCleanup: photoCleanupSummary,
+      auditFlushed: auditFlushed
     };
+  } catch (errDailyBackup) {
+    // DR-005: hapus salinan jika redaksi atau verifikasi gagal.
+    if (backupFile && typeof backupFile.setTrashed === "function") {
+      try { backupFile.setTrashed(true); } catch (eTrashDaily) {}
+    }
+    writeDailyBackupStatus_({
+      lastAttemptAt: nowIso,
+      lastStatus: "FAILED",
+      lastSuccessAt: prevStatus.lastSuccessAt || "",
+      lastSuccessDate: prevStatus.lastSuccessDate || "",
+      lastBackupId: prevStatus.lastBackupId || "",
+      lastBackupName: prevStatus.lastBackupName || "",
+      lastFailureAt: nowIso,
+      lastError: String(errDailyBackup),
+      retryDate: todayKey,
+      retryCount: retryCount,
+      retryScheduled: false
+    });
+    throw errDailyBackup;
   } finally {
     if (hasLock) {
       try { lock.releaseLock(); } catch (eRelDaily) {}

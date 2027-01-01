@@ -5225,6 +5225,99 @@ describe('AMS audit remediation regressions (API v3, S6-S8, AMS-12/13/14)', () =
     expect(usageOnly).toContain('*RINCIAN PEMAKAIAN AIR*');
     expect(usageOnly).not.toContain('SISA TAGIHAN');
   });
+
+  it('BULK-001: rejects ambiguous unquoted decimal-comma lines and extra columns while accepting quoted CSV', () => {
+    const ambiguous = parseBulkCustomersText('Budi,125,5,10000', []);
+    expect(ambiguous.parsed).toHaveLength(0);
+    expect(ambiguous.errors).toHaveLength(1);
+    expect(ambiguous.errors[0].message).toMatch(/ambigu|berlebih/i);
+
+    const extraPipe = parseBulkCustomersText('A001 | Budi | 100 | 0 | ekstra', []);
+    expect(extraPipe.parsed).toHaveLength(0);
+    expect(extraPipe.errors).toHaveLength(1);
+
+    const quotedOk = parseBulkCustomersText('Budi,"125,5",10000', []);
+    expect(quotedOk.errors).toHaveLength(0);
+    expect(quotedOk.parsed).toHaveLength(1);
+    expect(quotedOk.parsed[0].meterAwal).toBe(125.5);
+    expect(quotedOk.parsed[0].tunggakan).toBe(10000);
+  });
+
+  it('BULK-002: auto-generated customer IDs skip explicit IDs declared in the same batch', () => {
+    const existing = [{ id: 'A001', nama: 'Awal', meterAwal: 10, tunggakan: 0, status: 'LUNAS' as const }];
+    const batch = 'A002 | Budi | 100 | 0\nSiti | 200 | 0';
+    const res = parseBulkCustomersText(batch, existing);
+    expect(res.errors).toHaveLength(0);
+    expect(res.parsed.map(p => p.id)).toEqual(['A002', 'A003']);
+  });
+
+  it('CONTRACT-001/002: sendOrQueueActionWithResult forwards auditWarning, auditQueueError, and versionRefreshPending', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        success: true,
+        auditWarning: 'Perubahan tersimpan, tetapi jejak audit gagal masuk antrean retry.',
+        auditQueueError: true,
+        versionRefreshPending: true
+      })
+    }));
+
+    const res = await sendOrQueueActionWithResult(TEST_GAS_URL, 'tok-1', {
+      action: 'saveMeter',
+      id: 'A001',
+      meterKini: 50
+    });
+    expect(res.status).toBe('synced');
+    expect(res.ok).toBe(true);
+    expect(res.serverData?.auditWarning).toContain('jejak audit');
+    expect(res.serverData?.auditQueueError).toBe(true);
+    expect(res.serverData?.versionRefreshPending).toBe(true);
+  });
+
+  it('OFFLINE-001: flushOfflineActions skips overlapping execution via localStorage lease when Web Locks are unavailable', async () => {
+    const origLocks = (navigator as any).locks;
+    Object.defineProperty(navigator, 'locks', { value: undefined, configurable: true });
+    try {
+      setOfflineContext({ username: 'kasir1' });
+      saveOfflineQueue([
+        {
+          id: 'q-lease-1',
+          createdAt: '2026-12-15T10:00:00Z',
+          username: 'kasir1',
+          payload: { action: 'saveMeter', id: 'A001', meterKini: 12 }
+        }
+      ]);
+      // Simulasikan tab lain memegang lease aktif
+      localStorage.setItem('air_system_lock_lease_v1_air-offline-flush', JSON.stringify({
+        owner: 'other-tab-owner',
+        expiresAt: Date.now() + 20_000
+      }));
+      const fetchSpy = vi.fn();
+      vi.stubGlobal('fetch', fetchSpy);
+
+      const flushed = await flushOfflineActions(TEST_GAS_URL, 'tok-1');
+      expect(flushed).toBe(0);
+      expect(fetchSpy).not.toHaveBeenCalled();
+
+      // Setelah lease kedaluwarsa, flush harus dapat mengambil alih dan mengirim
+      localStorage.setItem('air_system_lock_lease_v1_air-offline-flush', JSON.stringify({
+        owner: 'stale-tab',
+        expiresAt: Date.now() - 1000
+      }));
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
+        ok: true,
+        status: 200,
+        json: async () => ({ success: true })
+      }));
+      const flushedAfter = await flushOfflineActions(TEST_GAS_URL, 'tok-1');
+      expect(flushedAfter).toBe(1);
+    } finally {
+      Object.defineProperty(navigator, 'locks', { value: origLocks, configurable: true });
+      localStorage.removeItem('air_system_lock_lease_v1_air-offline-flush');
+      clearOfflineQueue();
+    }
+  });
 });
 
 

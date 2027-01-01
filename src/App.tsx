@@ -747,6 +747,26 @@ export function resolveAdminWriteFeedback(
   }
 ): AdminWriteFeedback {
   if (result.status === 'synced') {
+    const serverData = result.serverData;
+    const warnings: string[] = [];
+    if (serverData?.auditWarning) warnings.push(serverData.auditWarning);
+    if (serverData?.versionRefreshPending) {
+      warnings.push('Penyegaran versi/cache server tertunda; perangkat lain mungkin memerlukan refresh manual.');
+    }
+    if (warnings.length > 0) {
+      return {
+        popup: {
+          title: labels.syncedTitle,
+          message: labels.syncedMessage,
+          variant: 'success'
+        },
+        toast: {
+          title: serverData?.auditQueueError ? 'Peringatan Jejak Audit' : 'Peringatan Sinkronisasi',
+          message: warnings.join(' '),
+          type: serverData?.auditQueueError ? 'error' : 'warning'
+        }
+      };
+    }
     return {
       popup: {
         title: labels.syncedTitle,
@@ -1643,7 +1663,8 @@ export function reconcileBalancesByCustomerAuthority(params: {
       ? Math.max(0, Number(rawM.totalTagihan))
       : 0;
     const computedTotal = Math.max(rawTotal, biayaAir + tunggakanLalu);
-    const isRecorded = rawM.isRecorded !== undefined ? Boolean(rawM.isRecorded) : meterKini > meterLalu;
+    // IMPORT-001: terima isRecorded hanya jika boolean asli agar string "false" tidak berubah menjadi true.
+    const isRecorded = typeof rawM.isRecorded === 'boolean' ? rawM.isRecorded : meterKini > meterLalu;
 
     let sisaTagihan: number;
     let totalTagihan: number;
@@ -2298,7 +2319,8 @@ export default function App() {
         if (!isSamePullSession()) return;
       }
 
-      if (detectedVersion === null || detectedVersion >= REQUIRED_API_VERSION) {
+      // COMPAT-001: jangan flush antrean offline sebelum kompatibilitas versi backend terverifikasi.
+      if (detectedVersion !== null && detectedVersion >= REQUIRED_API_VERSION) {
         const flushedCount = await flushOfflineActions(activeUrl, activeToken);
         if (!isSamePullSession()) return;
         if (flushedCount > 0) {
@@ -2591,6 +2613,18 @@ export default function App() {
       );
       return false;
     }
+    const cleanUrl = (syncConfig.webAppUrl || '').trim();
+    const isCurrentlyOnline = typeof navigator === 'undefined' || navigator.onLine;
+    // COMPAT-001: fail-closed saat online dan versi backend belum terverifikasi kompatibel.
+    if (isValidGasWebAppUrl(cleanUrl) && isCurrentlyOnline && backendApiVersionRef.current === null) {
+      showToast(
+        `Versi backend Apps Script belum terverifikasi. Periksa koneksi lalu tunggu pemeriksaan versi selesai sebelum ${actionLabel}.`,
+        'warning',
+        'Memeriksa Versi Backend'
+      );
+      void checkBackendVersion(cleanUrl);
+      return false;
+    }
     return true;
   };
 
@@ -2731,9 +2765,15 @@ export default function App() {
     const cleanUrl = (syncConfig.webAppUrl || '').trim();
     backendApiVersionRef.current = null;
     setBackendApiVersion(null);
-    setWritesBlockedByApiVersion(false);
-    if (!isValidGasWebAppUrl(cleanUrl)) return;
-    void checkBackendVersion(cleanUrl);
+    const hasRemote = isValidGasWebAppUrl(cleanUrl);
+    const isCurrentlyOnline = typeof navigator === 'undefined' || navigator.onLine;
+    setWritesBlockedByApiVersion(hasRemote && isCurrentlyOnline);
+    if (!hasRemote) return;
+    void checkBackendVersion(cleanUrl).then(ver => {
+      if (ver === null && (typeof navigator !== 'undefined' && !navigator.onLine)) {
+        setWritesBlockedByApiVersion(false);
+      }
+    });
   }, [syncConfig.webAppUrl, checkBackendVersion]);
 
   useEffect(() => {
@@ -2854,9 +2894,11 @@ export default function App() {
     const scheduleNext = (delayMs: number) => {
       clearTimer();
       if (cancelled || document.visibilityState !== 'visible') return;
+      // PERF-007: tambahkan jitter acak (±15%) agar perangkat aktif tidak melakukan polling serentak.
+      const jitteredDelay = Math.max(1000, Math.round(delayMs * (0.85 + Math.random() * 0.3)));
       timerId = window.setTimeout(() => {
         void runVersionCheck();
-      }, delayMs);
+      }, jitteredDelay);
     };
 
     const runVersionCheck = async () => {
@@ -3079,16 +3121,18 @@ export default function App() {
 
   const handleLogout = useCallback(() => {
     const myPending = getPendingOfflineCountForCurrentUser();
+    const myDead = getDeadLetterCountForCurrentUser();
     const inflight = hasInflightActions();
-    if (myPending > 0 || inflight) {
-      const detailText = myPending > 0
-        ? `Masih ada ${myPending} aksi offline milik akun Anda yang belum terkirim ke server.`
-        : 'Masih ada proses sinkronisasi yang sedang berjalan.';
+    if (myPending > 0 || myDead > 0 || inflight) {
+      const details: string[] = [];
+      if (myPending > 0) details.push(`${myPending} aksi offline milik akun Anda yang belum terkirim ke server`);
+      if (myDead > 0) details.push(`${myDead} item antrean gagal (dead-letter) yang perlu ditinjau`);
+      if (inflight) details.push('proses sinkronisasi yang sedang berjalan');
       requestConfirmRef.current(
-        'Keluar dengan Antrean Offline',
-        `${detailText}\n\nAntrean offline dan foto meter lokal akan tetap disimpan aman di perangkat ini dan akan dikirim otomatis saat Anda login kembali dengan akun yang sama.`,
+        'Keluar dengan Data Offline Lokal',
+        `Masih ada ${details.join(' serta ')}.\n\nPerhatian: logout normal TIDAK menghapus antrean offline, dead-letter, maupun foto meter lokal di profil browser ini agar data tidak hilang. Hindari memakai profil browser bersama.`,
         performSessionExit,
-        'Ya, Keluar & Simpan Antrean',
+        'Ya, Keluar & Pertahankan Data Lokal',
         false
       );
       return;
@@ -3250,8 +3294,14 @@ export default function App() {
 
     const passwordHash = await hashPasswordLocal(payload.password);
     if (!isSameSession()) return { success: false, message: 'Sesi telah berubah. Silakan ulangi tindakan.' };
-    const maxNum = users.reduce((max, u) => { const m = String(u.id).match(/\d+/); const n = m ? parseInt(m[0], 10) : 0; return n > max ? n : max; }, 0);
-    const newId = remoteAssignedId || `U${String(maxNum + 1).padStart(3, '0')}`;
+    const existingUserIds = new Set(users.map(u => String(u.id || '').trim().toUpperCase()));
+    let nextUserNum = users.reduce((max, u) => { const m = String(u.id).match(/\d+/); const n = m ? parseInt(m[0], 10) : 0; return n > max ? n : max; }, 0) + 1;
+    let fallbackId = `U${nextUserNum < 1000 ? String(nextUserNum).padStart(3, '0') : String(nextUserNum)}`;
+    while (existingUserIds.has(fallbackId.toUpperCase())) {
+      nextUserNum += 1;
+      fallbackId = `U${nextUserNum < 1000 ? String(nextUserNum).padStart(3, '0') : String(nextUserNum)}`;
+    }
+    const newId = remoteAssignedId || fallbackId;
 
     setUsers(prev => [...prev, { id: newId, username: cleanUsername, role: cleanRole, namaLengkap: cleanNama, passwordHash, createdAt: new Date().toISOString().slice(0, 10) }]);
     return { success: true, message: `Pengguna "${cleanNama}" ditambahkan.` };
@@ -3914,13 +3964,16 @@ export default function App() {
           const prevUser = currentUserRef.current;
           const nextUsername = parsedSession.user.username.trim().toLowerCase();
           const prevUsername = (prevUser?.username || '').trim().toLowerCase();
+          const prevToken = String(prevUser?.token || '');
+          const nextToken = String(parsedSession.user.token || '');
           sessionMetaRef.current = {
             username: parsedSession.user.username,
-            token: parsedSession.user.token || '',
+            token: nextToken,
             savedAt: parsedSession.savedAt ?? Date.now(),
             expiresAt: parsedSession.expiresAt ?? (Date.now() + PERSISTED_SESSION_TTL_MS)
           };
-          if (prevUsername && prevUsername === nextUsername) {
+          // AUTH-002: perubahan token pada username yang sama tetap dianggap pergantian sesi agar callback async lama tidak diterapkan.
+          if (prevUsername && prevUsername === nextUsername && prevToken === nextToken) {
             setCurrentUser(parsedSession.user);
             return;
           }
@@ -6591,7 +6644,9 @@ export default function App() {
           }
           const m = rawM as MeterRecord;
           const id = String(m.id || '').trim();
-          if (!id || !isNonNegFinite(m.meterLalu) || (m.meterKini !== null && m.meterKini !== undefined && !isNonNegFinite(m.meterKini))) {
+          const hasMeterKini = m.meterKini !== null && m.meterKini !== undefined;
+          const meterKiniInvalid = hasMeterKini && (!isNonNegFinite(m.meterKini) || Number(m.meterKini) < Number(m.meterLalu));
+          if (!id || !isNonNegFinite(m.meterLalu) || meterKiniInvalid) {
             invalidSkipped += 1;
             continue;
           }
@@ -6639,7 +6694,11 @@ export default function App() {
             return;
           }
           const filteredRevs = data.revisionRequests.filter(
-            (r: unknown): r is RevisionRequest => Boolean(r && typeof r === 'object' && 'idAjuan' in r)
+            (r: unknown): r is RevisionRequest => {
+              if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+              const rec = r as Record<string, unknown>;
+              return typeof rec.idAjuan === 'string' && rec.idAjuan.trim().length > 0;
+            }
           );
           invalidSkipped += data.revisionRequests.length - filteredRevs.length;
           cleanRevs = filteredRevs;
@@ -6662,11 +6721,25 @@ export default function App() {
               showToast('Entri periodReports tidak memiliki periode valid. Impor dibatalkan.', 'error', 'Format Salah');
               return;
             }
-            const repTxs = Array.isArray(r.transactions)
-              ? r.transactions
-                  .filter((t): t is PaymentTransaction => Boolean(t && typeof t === 'object'))
-                  .map((t: PaymentTransaction) => ({ ...t, tanggal: formatTanggal(t.tanggal) || t.tanggal }))
-              : [];
+            const repSeenTxNos = new Set<string>();
+            const repTxs: PaymentTransaction[] = [];
+            if (Array.isArray(r.transactions)) {
+              for (const rawRepTx of r.transactions as unknown[]) {
+                if (!rawRepTx || typeof rawRepTx !== 'object' || Array.isArray(rawRepTx)) {
+                  invalidSkipped += 1;
+                  continue;
+                }
+                const rt = rawRepTx as PaymentTransaction;
+                const rtNo = String(rt.noTransaksi || '').trim();
+                const rtKey = rtNo.toUpperCase();
+                if (!rtNo || repSeenTxNos.has(rtKey) || !isNonNegFinite(rt.jumlahBayar)) {
+                  invalidSkipped += 1;
+                  continue;
+                }
+                repSeenTxNos.add(rtKey);
+                repTxs.push({ ...rt, noTransaksi: rtNo, tanggal: formatTanggal(rt.tanggal) || rt.tanggal });
+              }
+            }
             cleanReports.push({ ...r, periode: formatPeriode(r.periode) || r.periode, transactions: repTxs });
           }
         }

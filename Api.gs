@@ -75,13 +75,14 @@ var MAX_SYNC_TX = 10000;
 
 function doPost(e) {
   var contents = (e && e.postData && typeof e.postData.contents === "string") ? e.postData.contents : "{}";
-  if (contents.length > MAX_POST_BODY_BYTES) {
+  var bodyByteLen = typeof utf8ByteLength_ === "function" ? utf8ByteLength_(contents) : contents.length;
+  if (bodyByteLen > MAX_POST_BODY_BYTES) {
     return ContentService.createTextOutput(JSON.stringify({
       success: false,
       status: "error",
       code: "PAYLOAD_TOO_LARGE",
       retryable: false,
-      message: "Ukuran permintaan melebihi batas maksimal server."
+      message: "Ukuran permintaan melebihi batas maksimal server (" + MAX_POST_BODY_BYTES + " byte UTF-8)."
     })).setMimeType(ContentService.MimeType.JSON);
   }
   var data;
@@ -739,7 +740,9 @@ function doPost(e) {
                 pendingPhotoUpload.targetRow,
                 pendingPhotoUpload.meterKini,
                 uploadedFotoUrl,
-                pendingPhotoUpload.saveMeterCacheKey
+                pendingPhotoUpload.saveMeterCacheKey,
+                pendingPhotoUpload.periodeAktif,
+                pendingPhotoUpload.actionId
               );
               if (attachRes && attachRes.ok) {
                 res.fotoUrl = uploadedFotoUrl;
@@ -2043,13 +2046,30 @@ function createSessionToken(userObj, skipScriptLock, expectedAuthVersion) {
       activeForUser.sort(function(a, b) {
         return a.createdAt - b.createdAt;
       });
+      var evictionFailures = 0;
       while (activeForUser.length >= MAX_SESSIONS_PER_USER) {
-        var oldest = activeForUser.shift();
+        var oldest = activeForUser[0];
         var oldKey = SESSION_KEY_PREFIX + oldest.tokenHash;
-        try { props.deleteProperty(oldKey); } catch (eDelProp) {}
-        if (cache) {
-          try { cache.remove(oldKey); } catch (eDelCache) {}
+        var deletedFromProps = false;
+        try {
+          props.deleteProperty(oldKey);
+          deletedFromProps = true;
+        } catch (eDelProp) {
+          console.error("Gagal menghapus sesi tertua saat eviction (" + oldKey + "): " + eDelProp);
         }
+        if (deletedFromProps) {
+          activeForUser.shift();
+          if (cache) {
+            try { cache.remove(oldKey); } catch (eDelCache) {}
+          }
+        } else {
+          // AUTH-003: pertahankan entri di indeks dan batalkan penerbitan sesi baru agar batas sesi tidak dilanggar diam-diam.
+          evictionFailures++;
+          break;
+        }
+      }
+      if (evictionFailures > 0) {
+        return "";
       }
     }
     activeForUser.push({ tokenHash: tokenHash, createdAt: now, expiresAt: expiresAt });
@@ -2389,9 +2409,11 @@ function tambahUserBaru(data) {
   var sheetUsers = ensureUsersSheet(ss);
   var rows = sheetUsers.getDataRange().getValues();
   var maxNum = 0;
+  var existingIdSet = {};
 
   for (var i = 1; i < rows.length; i++) {
-    var existingId = String(rows[i][0] || "");
+    var existingId = String(rows[i][0] || "").trim();
+    if (existingId) existingIdSet[existingId.toUpperCase()] = true;
     var matchNum = existingId.match(/\d+/);
     if (matchNum) {
       var n = parseInt(matchNum[0], 10);
@@ -2407,7 +2429,13 @@ function tambahUserBaru(data) {
     }
   }
 
-  var newId = "U" + ("000" + (maxNum + 1)).slice(-3);
+  // USER-001: jangan memotong digit setelah U999 dan pastikan ID belum terpakai.
+  var nextUserNum = maxNum + 1;
+  var newId = "U" + (nextUserNum < 1000 ? ("000" + nextUserNum).slice(-3) : String(nextUserNum));
+  while (existingIdSet[newId.toUpperCase()]) {
+    nextUserNum++;
+    newId = "U" + (nextUserNum < 1000 ? ("000" + nextUserNum).slice(-3) : String(nextUserNum));
+  }
   var hashedPass = hashPasswordGas(password);
   var nextRow = sheetUsers.getLastRow() + 1;
   sheetUsers.getRange(nextRow, 1, 1, 6).setNumberFormat("@").setValues([[
@@ -4945,12 +4973,20 @@ function bersihkanSheetUsersPadaBackup_(backupFile) {
   if (!sheetUsers) return;
   var lastRow = sheetUsers.getLastRow();
   if (lastRow >= 2) {
+    var count = lastRow - 1;
     var redactedValues = [];
-    for (var r = 2; r <= lastRow; r++) {
+    for (var r = 0; r < count; r++) {
       redactedValues.push(["[REDACTED]"]);
     }
-    sheetUsers.getRange(2, 3, redactedValues.length, 1).setValues(redactedValues);
+    sheetUsers.getRange(2, 3, count, 1).setValues(redactedValues);
     SpreadsheetApp.flush();
+    // DR-005: verifikasi ulang seluruh kolom password benar-benar ter-redaksi.
+    var verifiedValues = sheetUsers.getRange(2, 3, count, 1).getValues();
+    for (var vr = 0; vr < verifiedValues.length; vr++) {
+      if (String(verifiedValues[vr][0] || "") !== "[REDACTED]") {
+        throw new Error("Verifikasi redaksi password backup gagal pada baris USERS " + (vr + 2) + ".");
+      }
+    }
   }
 }
 
@@ -6861,7 +6897,6 @@ function ambilAuditLogsApi_(data) {
 
   var lastRow = sheet.getLastRow();
   var colCount = Math.min(11, sheet.getMaxColumns());
-  var rows = sheet.getRange(2, 1, lastRow - 1, colCount).getValues();
 
   var cleanCell = function(val) {
     return String(val || "").replace(/^'/, "");
@@ -6874,77 +6909,87 @@ function ambilAuditLogsApi_(data) {
   var offset = Math.max(0, Math.floor(Number(data && data.offset) || 0));
 
   var actionSet = {};
-  var matchedLogs = [];
+  var matchedCount = 0;
+  var pageLogs = [];
+  var CHUNK_ROWS = 500;
 
-  for (var i = rows.length - 1; i >= 0; i--) {
-    var row = rows[i];
-    var timestamp = formatTanggalSheet(row[0]);
-    var requestId = cleanCell(row[1]);
-    var username = cleanCell(row[2]);
-    var role = cleanCell(row[3]);
-    var aksi = cleanCell(row[4]);
-    var entityType = cleanCell(row[5]);
-    var entityId = cleanCell(row[6]);
-    var sebelum = cleanCell(row[7]);
-    var sesudah = cleanCell(row[8]);
-    var alasan = cleanCell(row[9]);
-    var meta = cleanCell(row[10]);
+  // AUDIT-PERF-001: baca secara bertahap dari baris terbaru untuk menekan puncak memori tanpa mengubah kontrak paginasi.
+  for (var endRow = lastRow; endRow >= 2; endRow -= CHUNK_ROWS) {
+    var startRow = Math.max(2, endRow - CHUNK_ROWS + 1);
+    var numRows = endRow - startRow + 1;
+    var rows = sheet.getRange(startRow, 1, numRows, colCount).getValues();
+    for (var i = rows.length - 1; i >= 0; i--) {
+      var row = rows[i];
+      var timestamp = formatTanggalSheet(row[0]);
+      var requestId = cleanCell(row[1]);
+      var username = cleanCell(row[2]);
+      var role = cleanCell(row[3]);
+      var aksi = cleanCell(row[4]);
+      var entityType = cleanCell(row[5]);
+      var entityId = cleanCell(row[6]);
+      var sebelum = cleanCell(row[7]);
+      var sesudah = cleanCell(row[8]);
+      var alasan = cleanCell(row[9]);
+      var meta = cleanCell(row[10]);
 
-    if (!timestamp && !requestId && !username && !aksi) continue;
+      if (!timestamp && !requestId && !username && !aksi) continue;
 
-    if (aksi) {
-      actionSet[aksi] = true;
-    }
+      if (aksi) {
+        actionSet[aksi] = true;
+      }
 
-    if (filterAksi && filterAksi !== "all" && aksi.toLowerCase() !== filterAksi) {
-      continue;
-    }
-    if (filterEntityType && filterEntityType !== "all" && entityType.toLowerCase() !== filterEntityType) {
-      continue;
-    }
-    if (search) {
-      var haystack = (
-        timestamp + " " +
-        requestId + " " +
-        username + " " +
-        aksi + " " +
-        entityType + " " +
-        entityId + " " +
-        alasan + " " +
-        sebelum + " " +
-        sesudah + " " +
-        meta
-      ).toLowerCase();
-      if (haystack.indexOf(search) === -1) {
+      if (filterAksi && filterAksi !== "all" && aksi.toLowerCase() !== filterAksi) {
         continue;
       }
-    }
+      if (filterEntityType && filterEntityType !== "all" && entityType.toLowerCase() !== filterEntityType) {
+        continue;
+      }
+      if (search) {
+        var haystack = (
+          timestamp + " " +
+          requestId + " " +
+          username + " " +
+          aksi + " " +
+          entityType + " " +
+          entityId + " " +
+          alasan + " " +
+          sebelum + " " +
+          sesudah + " " +
+          meta
+        ).toLowerCase();
+        if (haystack.indexOf(search) === -1) {
+          continue;
+        }
+      }
 
-    matchedLogs.push({
-      timestamp: timestamp,
-      requestId: requestId,
-      username: username,
-      role: role,
-      aksi: aksi,
-      entityType: entityType,
-      entityId: entityId,
-      sebelum: sebelum,
-      sesudah: sesudah,
-      alasan: alasan,
-      meta: meta
-    });
+      if (matchedCount >= offset && pageLogs.length < limit) {
+        pageLogs.push({
+          timestamp: timestamp,
+          requestId: requestId,
+          username: username,
+          role: role,
+          aksi: aksi,
+          entityType: entityType,
+          entityId: entityId,
+          sebelum: sebelum,
+          sesudah: sesudah,
+          alasan: alasan,
+          meta: meta
+        });
+      }
+      matchedCount++;
+    }
   }
 
   var availableActions = Object.keys(actionSet).sort();
-  var pageLogs = matchedLogs.slice(offset, offset + limit);
 
   return {
     success: true,
     status: "success",
     logs: pageLogs,
-    totalCount: matchedLogs.length,
+    totalCount: matchedCount,
     offset: offset,
-    hasMore: offset + pageLogs.length < matchedLogs.length,
+    hasMore: offset + pageLogs.length < matchedCount,
     availableActions: availableActions
   };
 }
@@ -6955,6 +7000,11 @@ function onEdit(e) {
   try {
     hasLock = lock.tryLock(3000);
   } catch (errLock) {}
+  // SYNC-002: jangan menjalankan invalidasi cache & increment dataVersion non-atomik bila lock gagal diperoleh.
+  if (!hasLock) {
+    console.warn("onEdit melewati invalidasi cache/dataVersion karena ScriptLock sedang sibuk.");
+    return;
+  }
   try {
     clearAllDataCache_();
     try {
@@ -6963,9 +7013,7 @@ function onEdit(e) {
       console.error("Gagal menaikkan dataVersion saat onEdit: " + errVer);
     }
   } finally {
-    if (hasLock) {
-      try { lock.releaseLock(); } catch (errRel) {}
-    }
+    try { lock.releaseLock(); } catch (errRel) {}
   }
 }
 

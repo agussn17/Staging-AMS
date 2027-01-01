@@ -27,7 +27,7 @@ const SyncModal = React.lazy(() => import('./components/modals/SyncModal').then(
 import { ConfirmModal } from './components/modals/ConfirmModal';
 import { ToastNotification, ToastItem, ToastType } from './components/modals/ToastNotification';
 import { createSnapshotFromState, filterTransactionsByPeriod, getTxMonthKey, periodNameToKey } from './utils/periodReports';
-import { formatPeriode, formatTanggal, formatRupiah, formatNumber, isRevisionLogMethod, isValidGasWebAppUrl } from './utils/formatters';
+import { formatPeriode, formatTanggal, formatRupiah, formatNumber, isRevisionLogMethod, isValidGasWebAppUrl, resolveMeterTarif } from './utils/formatters';
 import { hashPasswordLocal, normalizeUserRole, validateNewPassword, verifyLocalUserPassword } from './utils/auth';
 import {
   sendOrQueueActionWithResult, flushOfflineActions, setOfflineContext, hasPendingOfflineActions,
@@ -1651,8 +1651,9 @@ export function reconcileBalancesByCustomerAuthority(params: {
         ? Number(rawM.pemakaian)
         : meterKini - meterLalu
     );
-    const rawTarif = Number(rawM.tarif);
-    const tarif = rawTarif > 0 && Number.isFinite(rawTarif) ? rawTarif : cleanDefaultTarif;
+    // IMPORT-001: terima isRecorded hanya jika boolean asli agar string "false" tidak berubah menjadi true.
+    const isRecorded = typeof rawM.isRecorded === 'boolean' ? rawM.isRecorded : meterKini > meterLalu;
+    const tarif = resolveMeterTarif({ ...rawM, isRecorded }, cleanDefaultTarif);
     const biayaAir = rawM.biayaAir !== undefined && rawM.biayaAir !== null && Number.isFinite(Number(rawM.biayaAir))
       ? Math.max(0, Number(rawM.biayaAir))
       : pemakaian * tarif;
@@ -1663,8 +1664,6 @@ export function reconcileBalancesByCustomerAuthority(params: {
       ? Math.max(0, Number(rawM.totalTagihan))
       : 0;
     const computedTotal = Math.max(rawTotal, biayaAir + tunggakanLalu);
-    // IMPORT-001: terima isRecorded hanya jika boolean asli agar string "false" tidak berubah menjadi true.
-    const isRecorded = typeof rawM.isRecorded === 'boolean' ? rawM.isRecorded : meterKini > meterLalu;
 
     let sisaTagihan: number;
     let totalTagihan: number;
@@ -2137,7 +2136,13 @@ export default function App() {
     const reconciled = reconcileBalancesByCustomerAuthority({
       customers: sourceCustomers,
       meterRecords: sourceMeters,
-      defaultTarif: data.settings?.tarifDefault || settings.tarifDefault,
+      defaultTarif:
+        data.settings?.tarifDefault !== undefined &&
+        data.settings?.tarifDefault !== null &&
+        Number.isFinite(Number(data.settings.tarifDefault)) &&
+        Number(data.settings.tarifDefault) >= 0
+          ? Number(data.settings.tarifDefault)
+          : settings.tarifDefault,
       existingMeters: meterRecords,
       resolvePhotos: (existing, incoming) => {
         const fotoUrl = incoming.fotoUrl || undefined;

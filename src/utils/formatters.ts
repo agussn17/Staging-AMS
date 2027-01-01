@@ -549,4 +549,30 @@ export function sanitizeFileNameSegment(raw?: string | null, fallback = 'AIR'): 
   return cleaned || fallback;
 }
 
+function parseNonNegFiniteTarif(raw: unknown): number | null {
+  if (raw === undefined || raw === null || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
 
+/** True bila baris meter memiliki tarif terkunci yang valid (termasuk tarif = 0 saat sudah tercatat). */
+export function isFrozenMeterTarif(
+  meter?: { tarif?: unknown; isRecorded?: unknown } | null
+): boolean {
+  if (!meter) return false;
+  const parsed = parseNonNegFiniteTarif(meter.tarif);
+  if (parsed === null) return false;
+  return Boolean(meter.isRecorded === true) || parsed > 0;
+}
+
+/** Kembalikan tarif efektif baris meter tanpa menimpa tarif beku 0 dengan tarif default. */
+export function resolveMeterTarif(
+  meter: { tarif?: unknown; isRecorded?: unknown } | null | undefined,
+  defaultTarif: unknown
+): number {
+  if (meter && isFrozenMeterTarif(meter)) {
+    return parseNonNegFiniteTarif(meter.tarif) ?? 0;
+  }
+  return parseNonNegFiniteTarif(defaultTarif) ?? 0;
+}

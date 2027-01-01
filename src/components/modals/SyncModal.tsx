@@ -16,7 +16,7 @@ import {
   Radio
 } from 'lucide-react';
 import { ArchivedPeriodReport, GoogleSyncConfig, Customer, MeterRecord, PaymentTransaction, SystemSettings, UserRole } from '../../types';
-import { copyTextToClipboard, formatPeriode, formatTanggal, formatRupiah, isValidGasWebAppUrl } from '../../utils/formatters';
+import { copyTextToClipboard, formatPeriode, formatTanggal, formatRupiah, isValidGasWebAppUrl, resolveMeterTarif } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
 import { canApplySnapshotResponse, flushOfflineActions, hasAnyPendingOfflineActions, isSnapshotUnstableResponse } from '../../utils/offlineSync';
 import { useModalDialog } from '../../hooks/useModalDialog';
@@ -461,7 +461,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
       const meterLalu = Number(m.meterLalu) || 0;
       const meterKini = Number(m.meterKini) || meterLalu;
       const pemakaian = Math.max(0, m.pemakaian !== undefined ? Number(m.pemakaian) : meterKini - meterLalu);
-      const tarif = Number(m.tarif) || settings.tarifDefault || 19000;
+      const tarif = resolveMeterTarif(m, settings.tarifDefault);
       const biayaAir = m.biayaAir !== undefined ? Number(m.biayaAir) : pemakaian * tarif;
       const tunggakanLalu = Number(m.tunggakanLalu) || 0;
       const totalTagihan = Math.max(Number(m.totalTagihan) || 0, biayaAir + tunggakanLalu);
@@ -629,8 +629,11 @@ export const SyncModal: React.FC<SyncModalProps> = ({
             </div>
           </div>
           <button
+            type="button"
+            disabled={isLoading}
             onClick={onClose}
-            className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 transition-colors"
+            aria-label="Tutup modal sinkronisasi"
+            className="text-slate-400 hover:text-white p-1.5 rounded-lg hover:bg-slate-800 disabled:opacity-50 transition-colors"
           >
             <X className="w-5 h-5" />
           </button>
@@ -971,8 +974,10 @@ export const SyncModal: React.FC<SyncModalProps> = ({
         {/* Modal Footer */}
         <div className="bg-slate-800/90 border-t border-slate-700/80 px-5 py-3 flex items-center justify-end">
           <button
+            type="button"
+            disabled={isLoading}
             onClick={onClose}
-            className="bg-slate-700 hover:bg-slate-600 text-white font-semibold py-2 px-5 rounded-xl text-xs transition-colors"
+            className="bg-slate-700 hover:bg-slate-600 disabled:opacity-50 text-white font-semibold py-2 px-5 rounded-xl text-xs transition-colors"
           >
             Tutup
           </button>

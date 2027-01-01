@@ -588,11 +588,11 @@ async function withLocalStorageLeaseLock<T>(
   lockName: string,
   ttlMs: number,
   maxWaitMs: number,
-  fn: () => Promise<T>,
+  fn: (isLeaseValid: () => boolean) => Promise<T>,
   onBusyValue?: () => T
 ): Promise<T> {
   if (typeof localStorage === 'undefined') {
-    return fn();
+    return fn(() => true);
   }
   const key = `${OFFLINE_LEASE_PREFIX}${lockName}`;
   const owner = `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
@@ -627,7 +627,7 @@ async function withLocalStorageLeaseLock<T>(
       }
     } catch {
       // Bila localStorage tidak bisa dipakai untuk lease, lanjutkan eksekusi aman tanpa macet.
-      return fn();
+      return fn(() => true);
     }
     if (maxWaitMs <= 0 || Date.now() >= deadline) break;
     await new Promise(resolve => setTimeout(resolve, 25));
@@ -635,12 +635,54 @@ async function withLocalStorageLeaseLock<T>(
 
   if (!acquired) {
     if (onBusyValue) return onBusyValue();
-    return fn();
+    return fn(() => true);
+  }
+
+  let leaseLost = false;
+  let renewTimer: ReturnType<typeof setInterval> | null = null;
+  const verifyLease = (renew: boolean): boolean => {
+    if (leaseLost) return false;
+    try {
+      const currentRaw = localStorage.getItem(key);
+      if (!currentRaw) {
+        leaseLost = true;
+        return false;
+      }
+      const currentParsed = JSON.parse(currentRaw);
+      if (!currentParsed || currentParsed.owner !== owner) {
+        leaseLost = true;
+        return false;
+      }
+      if (renew) {
+        localStorage.setItem(key, JSON.stringify({ owner, expiresAt: Date.now() + ttlMs }));
+      }
+      return true;
+    } catch {
+      leaseLost = true;
+      return false;
+    }
+  };
+
+  if (ttlMs >= 5000 && typeof setInterval === 'function') {
+    const renewIntervalMs = Math.max(1000, Math.floor(ttlMs / 3));
+    renewTimer = setInterval(() => {
+      if (!verifyLease(true) && renewTimer !== null) {
+        clearInterval(renewTimer);
+        renewTimer = null;
+      }
+    }, renewIntervalMs);
+    if (typeof (renewTimer as { unref?: () => void }).unref === 'function') {
+      (renewTimer as { unref: () => void }).unref();
+    }
   }
 
   try {
-    return await fn();
+    return await fn(() => verifyLease(false));
   } finally {
+    if (renewTimer !== null) {
+      clearInterval(renewTimer);
+      renewTimer = null;
+    }
     try {
       const currentRaw = localStorage.getItem(key);
       if (currentRaw) {
@@ -657,7 +699,7 @@ async function withOfflineStorageLock<T>(fn: () => Promise<T>): Promise<T> {
   if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
     return navigator.locks.request(OFFLINE_STORAGE_LOCK_NAME, fn);
   }
-  return withLocalStorageLeaseLock(OFFLINE_STORAGE_LOCK_NAME, 5000, 1500, fn);
+  return withLocalStorageLeaseLock(OFFLINE_STORAGE_LOCK_NAME, 5000, 1500, () => fn());
 }
 
 export async function sendOrQueueActionWithResult(
@@ -934,11 +976,11 @@ export function flushOfflineActions(
 ): Promise<number> {
   if (!hasPendingOfflineActions()) return Promise.resolve(0);
   if (activeFlush) return activeFlush;
-  const run = () => flushQueue(webAppUrl, token);
+  const run = (isLeaseValid?: () => boolean) => flushQueue(webAppUrl, token, isLeaseValid);
   // Web Locks: cegah dua tab mengirim antrean yang sama bersamaan; gunakan fallback lease localStorage jika Web Locks tidak tersedia (OFFLINE-001).
   const locks = typeof navigator !== 'undefined' ? (navigator as any).locks : undefined;
   const started: Promise<number> = locks && typeof locks.request === 'function'
-    ? locks.request('air-offline-flush', run)
+    ? locks.request('air-offline-flush', () => run(() => true))
     : withLocalStorageLeaseLock('air-offline-flush', 30_000, 0, run, () => 0);
   activeFlush = started.finally(() => {
     activeFlush = null;
@@ -948,7 +990,8 @@ export function flushOfflineActions(
 
 async function flushQueue(
   webAppUrl: string | undefined,
-  token: string | undefined
+  token: string | undefined,
+  isLeaseValid?: () => boolean
 ): Promise<number> {
   if (writesBlockedByApiVersion) return 0;
   const url = (webAppUrl || '').trim();
@@ -968,8 +1011,9 @@ async function flushQueue(
   let synced = 0;
 
   for (const item of queue) {
-    // Hentikan bila sesi/akun berubah di tengah pengiriman antrean.
+    // Hentikan bila sesi/akun berubah atau lease multi-tab hilang di tengah pengiriman antrean.
     if (normalizeUsername(context.username) !== me) break;
+    if (isLeaseValid && !isLeaseValid()) break;
 
     // Lewati item bila sudah dihapus dari penyimpanan (mis. clearOfflineQueue saat flush berjalan).
     const latestItem = loadOfflineQueue().find(entry => entry.id === item.id);

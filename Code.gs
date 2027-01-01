@@ -182,7 +182,7 @@ function ensureAuditLogSheet_(ss) {
 function amanSel_(val) {
   if (val === null || val === undefined) return "";
   var s = String(val);
-  if (/^[\t\r ]*[=+\-@]/.test(s)) {
+  if (/^[\t\r\n ]*[=+\-@]/.test(s)) {
     return "'" + s;
   }
   return s;
@@ -2382,9 +2382,14 @@ function catatMeterPelanggan(idPelanggan, meterKini, petugas, fotoMeter, konfirm
                 message: "Gagal memulihkan tagihan meter " + nama + ": data pelanggan sementara tidak terbaca."
               };
             }
-            var recTarif = (pendObj && isFinite(Number(pendObj.tarif)) && Number(pendObj.tarif) > 0)
-              ? Number(pendObj.tarif)
-              : (Number(rowValsRec[5]) > 0 ? Number(rowValsRec[5]) : getTarifDefault());
+            var hasPendTarif = pendObj && pendObj.tarif !== undefined && pendObj.tarif !== null && typeof pendObj.tarif !== "boolean" && String(pendObj.tarif).trim() !== "";
+            var pendTarifNum = hasPendTarif ? Number(pendObj.tarif) : NaN;
+            var rawRowTarif = rowValsRec[5];
+            var hasRowTarif = rawRowTarif !== undefined && rawRowTarif !== null && typeof rawRowTarif !== "boolean" && String(rawRowTarif).trim() !== "";
+            var rowTarifNum = hasRowTarif ? Number(rawRowTarif) : NaN;
+            var recTarif = (isFinite(pendTarifNum) && pendTarifNum >= 0)
+              ? pendTarifNum
+              : ((isFinite(rowTarifNum) && rowTarifNum >= 0) ? rowTarifNum : getTarifDefault());
             var recTunggakanRaw = rowValsRec[7];
             var recTunggakanLalu = (pendObj && isFinite(Number(pendObj.tunggakanLalu)))
               ? Math.max(0, Number(pendObj.tunggakanLalu))
@@ -3140,14 +3145,23 @@ function batalCatatMeter(idPelanggan, alasan, opts) {
     }
   }
   var meterLaluReset = 0;
+  var hasTarifReset = false;
   var tarifReset = 0;
   if (dataInput[row - 1]) {
     meterLaluReset = Number(dataInput[row - 1][2]) || 0;
-    tarifReset = Number(dataInput[row - 1][5]) || 0;
+    var rawTarifReset = dataInput[row - 1][5];
+    if (rawTarifReset !== undefined && rawTarifReset !== null && typeof rawTarifReset !== "boolean" && String(rawTarifReset).trim() !== "") {
+      var parsedTarifReset = Number(rawTarifReset);
+      if (isFinite(parsedTarifReset) && parsedTarifReset >= 0) {
+        hasTarifReset = true;
+        tarifReset = parsedTarifReset;
+      }
+    }
   }
   var hasMeterLamaNum = meterLama !== "" && meterLama !== null && isFinite(Number(meterLama));
+  var effectiveTarifReset = hasTarifReset ? tarifReset : getTarifDefault();
   var expectedResetTotal = hasMeterLamaNum
-    ? Math.round(Math.max(0, Number(meterLama) - meterLaluReset) * (tarifReset > 0 ? tarifReset : getTarifDefault()) + tunggakanLalu)
+    ? Math.round(Math.max(0, Number(meterLama) - meterLaluReset) * effectiveTarifReset + tunggakanLalu)
     : tunggakanLalu;
   var effectiveTotalReset = (totalTagihan <= 0 && expectedResetTotal > 0) ? expectedResetTotal : totalTagihan;
   var sudahDibayar = Math.max(0, effectiveTotalReset - sisaTagihanSaatIni);

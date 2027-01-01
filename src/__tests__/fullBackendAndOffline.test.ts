@@ -4680,6 +4680,290 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(wrongPeriodAttach.ok).toBe(false);
     expect(wrongPeriodAttach.reason).toBe('PERIOD_CHANGED');
   });
+
+  it('33. Matriks Otorisasi Penuh doPost (F-05/F-06), TOKEN_MISMATCH, & Fallback ID ambilDaftarUsers', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+
+    env.invokePost('addUser', {
+      username: 'petugas_mtx',
+      password: 'Petugas#Pass123',
+      namaLengkap: 'Petugas Matrix',
+      role: 'petugas'
+    }, adminToken);
+    env.invokePost('addUser', {
+      username: 'pencatat_mtx',
+      password: 'Pencatat#Pass123',
+      namaLengkap: 'Pencatat Matrix',
+      role: 'pencatat'
+    }, adminToken);
+    const { token: petugasToken } = env.loginAs('petugas_mtx', 'Petugas#Pass123');
+    const { token: pencatatToken } = env.loginAs('pencatat_mtx', 'Pencatat#Pass123');
+
+    // TOKEN_MISMATCH: dua field token berbeda harus ditolak sebelum dispatch
+    const mismatchRes = JSON.parse(env.ctx.doPost({
+      postData: {
+        contents: JSON.stringify({
+          action: 'getVersion',
+          token: adminToken,
+          sessionToken: petugasToken
+        })
+      }
+    }).getContent());
+    expect(mismatchRes.success).toBe(false);
+    expect(mismatchRes.code).toBe('TOKEN_MISMATCH');
+
+    // Semua action khusus Admin wajib ditolak untuk petugas maupun pencatat
+    const adminOnlyActions: Array<{ action: string; payload?: Record<string, unknown> }> = [
+      { action: 'getUsers' },
+      { action: 'getAuditLogs' },
+      { action: 'getArchivedReports' },
+      { action: 'addUser', payload: { username: 'x', password: 'Password#123', namaLengkap: 'X', role: 'petugas' } },
+      { action: 'updateUser', payload: { id: 'U001', namaLengkap: 'Ubah' } },
+      { action: 'deleteUser', payload: { id: 'U002' } },
+      { action: 'forceLogoutUser', payload: { username: 'admin' } },
+      { action: 'addCustomer', payload: { id: 'M001', nama: 'Test', meterAwal: 0, tunggakan: 0 } },
+      { action: 'updateCustomer', payload: { id: 'M001', nama: 'Ubah' } },
+      { action: 'deleteCustomer', payload: { id: 'M001' } },
+      { action: 'revisePayment', payload: { noTransaksi: 'TRX-1', jumlahBayar: 1000, alasan: 'uji matrix' } },
+      { action: 'reviseMeter', payload: { id: 'M001', meterKiniBaru: 5, alasan: 'uji matrix' } },
+      { action: 'resetMeter', payload: { id: 'M001', actionId: 'RST-MTX-123', alasan: 'uji matrix' } },
+      { action: 'cancelPayment', payload: { noTransaksi: 'TRX-1', alasan: 'uji matrix' } },
+      { action: 'reconcileCash', payload: { targetKas: 0, alasan: 'uji matrix' } },
+      { action: 'updateSettings', payload: { settings: { tarifDefault: 3000 } } },
+      { action: 'rolloverPeriod', payload: { periodeSebelum: 'Desember 2026', periodeBaru: 'Januari 2027' } },
+      { action: 'syncAllData', payload: { customers: [], meterRecords: [], transactions: [] } },
+      { action: 'resetAllData', payload: { password: 'AdminPass#123', verifyOnly: true } },
+      { action: 'approveRevisionRequest', payload: { idAjuan: 'AJ-1' } },
+      { action: 'rejectRevisionRequest', payload: { idAjuan: 'AJ-1', alasan: 'uji matrix' } }
+    ];
+
+    for (const item of adminOnlyActions) {
+      const petRes = env.invokePost(item.action, item.payload || {}, petugasToken);
+      expect(petRes.success, `petugas harus ditolak pada ${item.action}`).toBe(false);
+      expect(petRes.forbidden, `petugas forbidden pada ${item.action}`).toBe(true);
+
+      const penRes = env.invokePost(item.action, item.payload || {}, pencatatToken);
+      expect(penRes.success, `pencatat harus ditolak pada ${item.action}`).toBe(false);
+      expect(penRes.forbidden, `pencatat forbidden pada ${item.action}`).toBe(true);
+    }
+
+    // Pencatat ditolak pada pembayaran & pengajuan revisi pembayaran, serta transaksi kosong
+    const penPay = env.invokePost('processPayment', { idPelanggan: 'A001', jumlahBayar: 1000, metode: 'Tunai' }, pencatatToken);
+    expect(penPay.success).toBe(false);
+    expect(penPay.forbidden).toBe(true);
+
+    for (const deniedType of ['BATAL_BAYAR', 'REVISI_BAYAR']) {
+      const penSubRevPay = env.invokePost('submitRevisionRequest', {
+        tipe: deniedType,
+        targetId: 'TRX-1',
+        alasan: 'uji pencatat ditolak'
+      }, pencatatToken);
+      expect(penSubRevPay.success, `pencatat harus ditolak pada ${deniedType}`).toBe(false);
+      expect(penSubRevPay.forbidden, `pencatat forbidden pada ${deniedType}`).toBe(true);
+    }
+
+    const penTx = env.invokePost('getTransactions', {}, pencatatToken);
+    expect(penTx.transactions).toEqual([]);
+
+    // Fallback ID ambilDaftarUsers tidak memotong baris >= 1000 menjadi U000
+    const origEnsureUsers = env.ctx.ensureUsersSheet;
+    const fakeRows: unknown[][] = [['ID', 'Username', 'Password', 'Role', 'Nama Lengkap', 'LAST_ACTIVE']];
+    for (let i = 1; i < 1000; i++) {
+      fakeRows.push(['', '', '', '', '', '']);
+    }
+    fakeRows.push(['', 'user_row_1000', 'x', 'petugas', 'Baris 1000', '']);
+    env.ctx.ensureUsersSheet = () => ({
+      getDataRange: () => ({ getValues: () => fakeRows })
+    });
+    const listRes = env.ctx.ambilDaftarUsers();
+    env.ctx.ensureUsersSheet = origEnsureUsers;
+    expect(listRes.users).toHaveLength(1);
+    expect(listRes.users[0].id).toBe('U1000');
+  });
+
+  it('34. Audit 5 Pilar: updateCustomer pertahankan tarif beku 0 & amanSel_/safeCell_ netralkan newline formula', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+
+    // Security: leading newline + formula trigger wajib diberi apostrof
+    expect(env.ctx.amanSel_('\n=SUM(A1:A2)')).toBe("'\n=SUM(A1:A2)");
+    expect(env.ctx.safeCell_('\r\n+1+1')).toBe("'\r\n+1+1");
+    expect(env.ctx.safeCell_('Nama Normal')).toBe('Nama Normal');
+
+    // Logic: saat baris INPUT METER memiliki tarif beku 0, ubah tunggakan via updateCustomer tidak boleh mengganti tarif menjadi tarifDefault
+    env.invokePost('addCustomer', {
+      id: 'T000',
+      nama: 'Pelanggan Gratis',
+      meterAwal: 10,
+      tunggakan: 5000
+    }, adminToken);
+    env.invokePost('saveMeter', {
+      id: 'T000',
+      meterKini: 20,
+      periode: 'Desember 2026',
+      actionId: 'MTR-T000-1'
+    }, adminToken);
+
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const rowsBefore = shInput.getDataRange().getValues();
+    const rowIdx = rowsBefore.findIndex((r: unknown[]) => String(r[0]) === 'T000');
+    expect(rowIdx).toBeGreaterThanOrEqual(1);
+    // Bekukan kondisi pelanggan yang dicatat saat tarif = 0: biayaAir = 0, tunggakanLalu = 5000, totalTagihan = 5000
+    const shCust = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const custRows = shCust.getDataRange().getValues();
+    const custIdx = custRows.findIndex((r: unknown[]) => String(r[0]) === 'T000');
+    expect(custIdx).toBeGreaterThanOrEqual(1);
+    shCust.getRange(custIdx + 1, 4).setValue(5000);
+    shInput.getRange(rowIdx + 1, 6).setValue(0);
+    shInput.getRange(rowIdx + 1, 7).setValue(0);
+    shInput.getRange(rowIdx + 1, 9).setValue(5000);
+
+    const verBefore = env.ctx.getDataVersion_();
+    const updRes = env.invokePost('updateCustomer', {
+      id: 'T000',
+      tunggakan: 8000,
+      prevTunggakan: 5000,
+      expectedDataVersion: verBefore,
+      alasan: 'Koreksi saldo tunggakan pelanggan gratis'
+    }, adminToken);
+    expect(updRes.success).toBe(true);
+
+    const updatedRow = shInput.getRange(rowIdx + 1, 1, 1, 9).getValues()[0];
+    expect(Number(updatedRow[5])).toBe(0); // tarif tetap 0
+    expect(Number(updatedRow[6])).toBe(0); // biayaAir tetap 0 (bukan 10 * tarifDefault)
+    expect(Number(updatedRow[7])).toBe(8000); // tunggakanLalu diperbarui +3000
+    expect(Number(updatedRow[8])).toBe(8000); // totalTagihan = 0 + 8000
+  });
+
+  it('35. Audit Mendalam Putaran 2: pemulihan catatMeterPelanggan & batalCatatMeter mempertahankan tarif beku 0', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+
+    env.invokePost('addCustomer', {
+      id: 'Z000',
+      nama: 'Pelanggan Bebas Biaya',
+      meterAwal: 10,
+      tunggakan: 5000
+    }, adminToken);
+    env.invokePost('saveMeter', {
+      id: 'Z000',
+      meterKini: 20,
+      periode: 'Desember 2026',
+      actionId: 'MTR-Z000-1'
+    }, adminToken);
+
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shCust = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const inputRows = shInput.getDataRange().getValues();
+    const mIdx = inputRows.findIndex((r: unknown[]) => String(r[0]) === 'Z000');
+    const custRows = shCust.getDataRange().getValues();
+    const cIdx = custRows.findIndex((r: unknown[]) => String(r[0]) === 'Z000');
+    expect(mIdx).toBeGreaterThanOrEqual(1);
+    expect(cIdx).toBeGreaterThanOrEqual(1);
+
+    // Simulasikan tarif beku 0 dengan marker pemulihan tertunda AIR_MTR_PEND_Z000
+    shCust.getRange(cIdx + 1, 4).setValue(5000);
+    shInput.getRange(mIdx + 1, 6).setValue(0);
+    shInput.getRange(mIdx + 1, 7).setValue(0);
+    shInput.getRange(mIdx + 1, 9).setValue(5000);
+    env.ctx.PropertiesService.getScriptProperties().setProperty('AIR_MTR_PEND_Z000', JSON.stringify({
+      meterKini: 20,
+      tarif: 0,
+      tunggakanLalu: 5000,
+      biayaAir: 0,
+      totalTagihan: 5000
+    }));
+
+    const recRes = env.ctx.catatMeterPelanggan('Z000', 20, 'Admin', '', false, 'MTR-Z000-REC');
+    expect(recRes.success).toBe(true);
+    expect(recRes.recoveredBilling).toBe(true);
+    const afterRecRow = shInput.getRange(mIdx + 1, 1, 1, 9).getValues()[0];
+    expect(Number(afterRecRow[5])).toBe(0);
+    expect(Number(afterRecRow[6])).toBe(0);
+    expect(Number(afterRecRow[8])).toBe(5000);
+
+    // Pastikan batalCatatMeter memakai tarif beku 0 (bukan fallback getTarifDefault) saat totalTagihan = 0
+    shCust.getRange(cIdx + 1, 4).setValue(0);
+    shInput.getRange(mIdx + 1, 6).setValue(0);
+    shInput.getRange(mIdx + 1, 7).setValue(0);
+    shInput.getRange(mIdx + 1, 8).setValue(0);
+    shInput.getRange(mIdx + 1, 9).setValue(0);
+    const rstRes = env.invokePost('resetMeter', {
+      id: 'Z000',
+      periode: 'Desember 2026',
+      actionId: 'RST-Z000-1',
+      alasan: 'Koreksi pencatatan meter gratis'
+    }, adminToken);
+    expect(rstRes.success).toBe(true);
+    expect(shInput.getRange(mIdx + 1, 4).getValue()).toBe('');
+  });
+
+  it('36. Audit Mendalam Putaran 3: bekukanTarifBarisTercatat_ & migrasiV2 pertahankan tarif 0 eksplisit tanpa menimpa sel kosong/boolean', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shSetting = env.ss.getSheetByName('SETTING')!;
+
+    // Set tarifDefault awal ke 19000
+    shSetting.getRange('B1').setValue(19000);
+
+    // Tambah 4 pelanggan tercatat dengan kondisi kolom F berbeda
+    const ids = ['T001', 'T002', 'T003', 'T004'];
+    ids.forEach((id, idx) => {
+      env.invokePost('addCustomer', {
+        id,
+        nama: `Pelanggan Uji ${idx + 1}`,
+        meterAwal: 10,
+        tunggakan: 0
+      }, adminToken);
+      env.invokePost('saveMeter', {
+        id,
+        meterKini: 20,
+        periode: 'Desember 2026',
+        actionId: `MTR-${id}-1`
+      }, adminToken);
+    });
+
+    const getRowById = (id: string) =>
+      shInput.getDataRange().getValues().findIndex((r: unknown[]) => String(r[0]) === id) + 1;
+
+    const rZero = getRowById('T001');
+    const rValid = getRowById('T002');
+    const rBlank = getRowById('T003');
+    const rBool = getRowById('T004');
+
+    shInput.getRange(rZero, 6).setValue(0);
+    shInput.getRange(rValid, 6).setValue(18500);
+    shInput.getRange(rBlank, 6).setValue('');
+    shInput.getRange(rBool, 6).setValue(false);
+
+    // Ubah tarifDefault lewat updateSettings (memicu bekukanTarifBarisTercatat_)
+    const updRes = env.invokePost('updateSettings', {
+      settings: { tarifDefault: 22000 },
+      alasan: 'Uji pembekuan tarif putaran 3'
+    }, adminToken);
+    expect(updRes.success).toBe(true);
+
+    expect(shInput.getRange(rZero, 6).getValue()).toBe(0);
+    expect(shInput.getRange(rValid, 6).getValue()).toBe(18500);
+    expect(shInput.getRange(rBlank, 6).getValue()).toBe(19000);
+    expect(shInput.getRange(rBool, 6).getValue()).toBe(19000);
+
+    // Uji migrasiV2 saat kolom F masih berbentuk formula yang mengevaluasi ke 0 vs kosong
+    shSetting.getRange('B1').setValue(19000);
+    shInput.getRange(rZero, 6).setFormula('=IF(TRUE;0;19000)');
+    shInput.getRange(rZero, 6).setValue(0);
+    shInput.getRange(rBlank, 6).setFormula('=IF(TRUE;"";19000)');
+    shInput.getRange(rBlank, 6).setValue('');
+    // Pastikan migrasiV2 menganggap formula tetap ada pada mock sheet jika setFormula tidak menimpa value
+    shInput.getRange(rZero, 6).setFormula('=0');
+    shInput.getRange(rBlank, 6).setFormula('=""');
+    const migRes = env.ctx.migrasiV2(false);
+    expect(migRes.success).toBe(true);
+    expect(shInput.getRange(rZero, 6).getValue()).toBe(0);
+    expect(shInput.getRange(rBlank, 6).getValue()).toBe(19000);
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

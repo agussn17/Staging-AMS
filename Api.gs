@@ -108,7 +108,18 @@ function doPost(e) {
   }
 
   var action = data.action;
-  var token = data.token || data.sessionToken || "";
+  var hasRawToken = typeof data.token === "string" && data.token.trim() !== "";
+  var hasRawSessionToken = typeof data.sessionToken === "string" && data.sessionToken.trim() !== "";
+  if (hasRawToken && hasRawSessionToken && data.token.trim() !== data.sessionToken.trim()) {
+    return ContentService.createTextOutput(JSON.stringify({
+      success: false,
+      status: "error",
+      code: "TOKEN_MISMATCH",
+      retryable: false,
+      message: "Field token dan sessionToken tidak cocok."
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+  var token = hasRawToken ? data.token.trim() : (hasRawSessionToken ? data.sessionToken.trim() : "");
 
   // Layani login DI LUAR LockService utama dengan rate-limit global & per-user
   if (action === "login") {
@@ -589,8 +600,7 @@ function doPost(e) {
       if (authSync.ok) mutationStarted = true;
       res = authSync.ok ? sinkronkanSemuaDataDariApp(data) : authSync.response;
     } else if (action === "resetAllData") {
-      var resetToken = data.sessionToken || data.token || "";
-      var authResetAll = requireAuth(resetToken, "admin");
+      var authResetAll = requireAuth(token, "admin");
       if (!authResetAll.ok) {
         if (authResetAll.response && authResetAll.response.forbidden) {
           res = {
@@ -837,7 +847,7 @@ function safeCell_(val) {
   if (typeof amanSel_ === "function") return amanSel_(val);
   if (val === null || val === undefined) return "";
   var s = String(val);
-  return /^[\t\r ]*[=+\-@]/.test(s) ? "'" + s : s;
+  return /^[\t\r\n ]*[=+\-@]/.test(s) ? "'" + s : s;
 }
 
 function bekukanTarifBarisTercatat_(ss, fallbackTarif) {
@@ -856,8 +866,12 @@ function bekukanTarifBarisTercatat_(ss, fallbackTarif) {
   for (var i = 0; i < count; i++) {
     var isRecorded = dVals[i][0] !== "" && dVals[i][0] !== null && dVals[i][0] !== undefined;
     if (isRecorded) {
-      var curNum = Number(fVals[i][0]);
-      var frozenVal = (isFinite(curNum) && curNum > 0) ? curNum : fallback;
+      var rawF = fVals[i][0];
+      var curNum = Number(rawF);
+      var hasExplicitTarif = rawF !== "" && rawF !== null && rawF !== undefined &&
+        typeof rawF !== "boolean" && String(rawF).trim() !== "" &&
+        isFinite(curNum) && curNum >= 0;
+      var frozenVal = hasExplicitTarif ? curNum : fallback;
       nextCells.push([frozenVal]);
       frozenCount++;
     } else {
@@ -2359,7 +2373,7 @@ function ambilDaftarUsers() {
   for (var i = 1; i < rows.length; i++) {
     if (rows[i][0] || rows[i][1]) {
       users.push({
-        id: String(rows[i][0] || ("U" + ("00" + i).slice(-3))),
+        id: String(rows[i][0] || (i < 1000 ? ("U" + ("00" + i).slice(-3)) : ("U" + String(i)))),
         username: String(rows[i][1] || ""),
         role: normalizeRoleGas_(rows[i][3]),
         namaLengkap: String(rows[i][4] || rows[i][1] || ""),
@@ -3843,7 +3857,12 @@ function updateCustomerApi(data) {
             var mLaluVal = Number(mCalcVals[0]) || 0;
             var mKiniValCalc = Number(mCalcVals[1]) || 0;
             var mPakaiVal = Math.max(0, mKiniValCalc - mLaluVal);
-            var mTarifVal = Number(mCalcVals[3]) || Number(ambilSettings().settings.tarifDefault) || 0;
+            var rawTarifCell = mCalcVals[3];
+            var hasValidFrozenTarif = rawTarifCell !== "" && rawTarifCell !== null && rawTarifCell !== undefined &&
+              typeof rawTarifCell !== "boolean" && isFinite(Number(rawTarifCell)) && Number(rawTarifCell) >= 0;
+            var mTarifVal = hasValidFrozenTarif
+              ? Number(rawTarifCell)
+              : (Number(ambilSettings().settings.tarifDefault) || 0);
             var mBiayaVal = Math.round(mPakaiVal * mTarifVal);
             pastikanKalkulasiBarisMeter_(sheetInputUpd, inputTargetRow, mPakaiVal, mBiayaVal, Math.round(mBiayaVal + updatedTunggakanLalu));
           }

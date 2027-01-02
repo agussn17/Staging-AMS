@@ -65,7 +65,7 @@ const MONTH_ALIASES: Record<string, number> = {
 
 export function periodNameToKey(periode: string): string | null {
   if (!periode) return null;
-  const formatted = formatPeriode(periode) || periode;
+  const formatted = formatPeriode(periode) || String(periode);
   const trimmed = formatted.trim();
 
   // Direct YYYY-MM check
@@ -94,6 +94,7 @@ export function periodNameToKey(periode: string): string | null {
 }
 
 export function keyToPeriodName(key: string): string {
+  if (typeof key !== 'string') return String(key ?? '');
   const match = key.match(/^(\d{4})-(\d{2})$/);
   if (!match) return key;
   const year = match[1];
@@ -103,11 +104,13 @@ export function keyToPeriodName(key: string): string {
 }
 
 export function shiftMonthKey(key: string, deltaMonths: number): string {
+  if (typeof key !== 'string') return String(key ?? '');
+  if (!Number.isFinite(deltaMonths)) return key;
   const match = key.match(/^(\d{4})-(\d{2})$/);
   if (!match) return key;
   const year = parseInt(match[1], 10);
   const month = parseInt(match[2], 10);
-  const totalMonths = year * 12 + (month - 1) + deltaMonths;
+  const totalMonths = year * 12 + (month - 1) + Math.trunc(deltaMonths);
   const newYear = Math.floor(totalMonths / 12);
   const newMonth = ((totalMonths % 12) + 12) % 12 + 1;
   return `${newYear}-${String(newMonth).padStart(2, '0')}`;
@@ -146,7 +149,7 @@ export function getTxMonthKey(tx: PaymentTransaction): string | null {
     }
   }
 
-  if (tx.noTransaksi) {
+  if (typeof tx.noTransaksi === 'string' && tx.noTransaksi) {
     const trxMatch = tx.noTransaksi.match(/TRX-(\d{4})(\d{2})/);
     if (trxMatch) {
       const y = parseInt(trxMatch[1], 10);
@@ -221,19 +224,33 @@ export function reconstructReportForMonthKey(
       ...t,
       tanggal: formatTanggal(t.tanggal) || t.tanggal
     }))
-    .sort((a, b) => a.tanggal.localeCompare(b.tanggal) || String(a.noTransaksi || '').localeCompare(String(b.noTransaksi || '')));
+    .sort((a, b) => String(a.tanggal || '').localeCompare(String(b.tanggal || '')) || String(a.noTransaksi || '').localeCompare(String(b.noTransaksi || '')));
+
+  const normalizeId = (raw?: string) => String(raw || '').trim().toUpperCase();
+  const toNonNegFinite = (raw: unknown): number => {
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
 
   const activeMonthTxs = monthTxs.filter(t => !t.isCancelled);
   const customerPaymentTxs = activeMonthTxs.filter(t =>
-    t.idPelanggan !== 'SYS' && String(t.metode || '').toUpperCase() !== 'PENYESUAIAN' && !isRevisionLogMethod(t.metode)
+    normalizeId(t.idPelanggan) !== 'SYS' && String(t.metode || '').toUpperCase() !== 'PENYESUAIAN' && !isRevisionLogMethod(t.metode)
   );
 
+  // Build normalized lookup indexes once to avoid repeated O(N) scans per customer
+  const customerById = new Map<string, Customer>();
+  const meterById = new Map<string, MeterRecord>();
+  const activeTxsByCust = new Map<string, PaymentTransaction[]>();
+  const firstTxByCust = new Map<string, PaymentTransaction>();
+
   // Collect all unique customer IDs in consistent order (case-insensitive)
-  const normalizeId = (raw?: string) => String(raw || '').trim().toUpperCase();
   const orderedIds: string[] = [];
   const seen = new Set<string>();
   customers.forEach(c => {
     const key = normalizeId(c.id);
+    if (key && !customerById.has(key)) {
+      customerById.set(key, c);
+    }
     if (key && !seen.has(key)) {
       seen.add(key);
       orderedIds.push(c.id);
@@ -241,16 +258,32 @@ export function reconstructReportForMonthKey(
   });
   meterRecords.forEach(m => {
     const key = normalizeId(m.id);
+    if (key && !meterById.has(key)) {
+      meterById.set(key, m);
+    }
     if (key && !seen.has(key)) {
       seen.add(key);
       orderedIds.push(m.id);
     }
   });
-  monthTxs.filter(t => normalizeId(t.idPelanggan) !== 'SYS' && String(t.metode || '').toUpperCase() !== 'PENYESUAIAN' && !isRevisionLogMethod(t.metode)).forEach(t => {
+  monthTxs.forEach(t => {
     const key = normalizeId(t.idPelanggan);
-    if (key && !seen.has(key)) {
+    if (key && !firstTxByCust.has(key)) {
+      firstTxByCust.set(key, t);
+    }
+    if (key && key !== 'SYS' && String(t.metode || '').toUpperCase() !== 'PENYESUAIAN' && !isRevisionLogMethod(t.metode) && !seen.has(key)) {
       seen.add(key);
       orderedIds.push(t.idPelanggan);
+    }
+  });
+  customerPaymentTxs.forEach(t => {
+    const key = normalizeId(t.idPelanggan);
+    if (!key) return;
+    const list = activeTxsByCust.get(key);
+    if (list) {
+      list.push(t);
+    } else {
+      activeTxsByCust.set(key, [t]);
     }
   });
 
@@ -259,13 +292,13 @@ export function reconstructReportForMonthKey(
 
   orderedIds.forEach(id => {
     const idKey = normalizeId(id);
-    const cust = customers.find(c => normalizeId(c.id) === idKey);
-    const curMeter = meterRecords.find(m => normalizeId(m.id) === idKey);
-    const custActiveTxs = customerPaymentTxs.filter(t => normalizeId(t.idPelanggan) === idKey);
-    const custAnyTx = monthTxs.find(t => normalizeId(t.idPelanggan) === idKey);
+    const cust = customerById.get(idKey);
+    const curMeter = meterById.get(idKey);
+    const custActiveTxs = activeTxsByCust.get(idKey) || [];
+    const custAnyTx = firstTxByCust.get(idKey);
 
     const nama = cust?.nama || curMeter?.nama || custAnyTx?.namaPelanggan || id;
-    const paidInMonth = custActiveTxs.reduce((sum, t) => sum + (t.jumlahBayar || 0), 0);
+    const paidInMonth = custActiveTxs.reduce((sum, t) => sum + toNonNegFinite(t.jumlahBayar), 0);
 
     let totalTagihan = 0;
     let sisaTagihan = 0;
@@ -273,18 +306,25 @@ export function reconstructReportForMonthKey(
     if (custActiveTxs.length > 0) {
       const firstTx = custActiveTxs[0];
       const lastTx = custActiveTxs[custActiveTxs.length - 1];
-      sisaTagihan = Math.max(0, lastTx.sisaTunggakan ?? Math.max(0, (firstTx.totalTagihan || 0) - paidInMonth));
-      totalTagihan = Math.max(firstTx.totalTagihan || 0, paidInMonth + sisaTagihan);
+      const firstTotal = toNonNegFinite(firstTx.totalTagihan);
+      const lastSisaRaw = lastTx.sisaTunggakan !== undefined && lastTx.sisaTunggakan !== null
+        ? Number(lastTx.sisaTunggakan)
+        : Number.NaN;
+      sisaTagihan = Number.isFinite(lastSisaRaw)
+        ? Math.max(0, lastSisaRaw)
+        : Math.max(0, firstTotal - paidInMonth);
+      totalTagihan = Math.max(firstTotal, paidInMonth + sisaTagihan);
     } else if (isImmediatePrevious && curMeter) {
       // Unpaid balance carried forward from immediate previous month
-      sisaTagihan = Math.max(0, curMeter.tunggakanLalu || 0);
+      sisaTagihan = toNonNegFinite(curMeter.tunggakanLalu);
       totalTagihan = sisaTagihan;
     } else if (isImmediatePrevious && cust) {
-      sisaTagihan = Math.max(0, cust.tunggakan || 0);
+      sisaTagihan = toNonNegFinite(cust.tunggakan);
       totalTagihan = sisaTagihan;
     }
 
-    const meterKini = isImmediatePrevious && curMeter ? curMeter.meterLalu : 0;
+    const rawMeterLalu = isImmediatePrevious && curMeter ? Number(curMeter.meterLalu) : 0;
+    const meterKini = Number.isFinite(rawMeterLalu) ? rawMeterLalu : 0;
     const meterLalu = meterKini;
     const hasReliableSource = custActiveTxs.length > 0 || isImmediatePrevious;
     const meterStatus: MeterRecord['status'] = !hasReliableSource

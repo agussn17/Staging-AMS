@@ -163,7 +163,10 @@ function sha256Fallback(str: string): string {
   let result = '';
 
   const words: number[] = [];
-  const utf8Bytes = new TextEncoder().encode(str);
+  const utf8Bytes: number[] =
+    typeof TextEncoder !== 'undefined'
+      ? Array.from(new TextEncoder().encode(str))
+      : Array.from(unescape(encodeURIComponent(str))).map((ch) => ch.charCodeAt(0));
   const bitLength = utf8Bytes.length * 8;
 
   const hash: number[] = [];

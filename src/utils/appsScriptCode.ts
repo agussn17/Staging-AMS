@@ -23,11 +23,21 @@ export async function loadMigrasiGsCode(): Promise<string> {
 }
 
 function escapeGsString(value: string): string {
-  return String(value ?? '').replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r?\n/g, ' ');
+  return String(value ?? '')
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\r?\n/g, ' ')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 }
 
 function escapeSafeGsCell(value: string): string {
   return escapeGsString(sanitizeSpreadsheetFormulaValue(String(value ?? '')));
+}
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
 }
 
 function formatGsArray(rows: string[]): string {
@@ -131,18 +141,27 @@ export function generateSetupGsCode(
     const rowNum = idx + 2;
     const cleanId = escapeSafeGsCell(c.id);
     const cleanName = escapeSafeGsCell(c.nama);
-    return `    ["${cleanId}", "${cleanName}", ${Number(c.meterAwal) || 0}, ${Number(c.tunggakan) || 0}, '=IF(D${rowNum}<=0;"LUNAS";"BELUM LUNAS")']`;
+    return `    ["${cleanId}", "${cleanName}", ${toFiniteNumber(c.meterAwal)}, ${toFiniteNumber(c.tunggakan)}, '=IF(D${rowNum}<=0;"LUNAS";"BELUM LUNAS")']`;
+  });
+
+  const meterMap = new Map<string, MeterRecord>();
+  meterRecords.forEach(item => {
+    const key = String(item.id || '').trim().toUpperCase();
+    if (key && !meterMap.has(key)) meterMap.set(key, item);
   });
 
   const meterRows = customers.map((c, idx) => {
     const rowNum = idx + 2;
     const cleanId = escapeSafeGsCell(c.id);
-    const m = meterRecords.find(item => String(item.id || '').trim().toUpperCase() === String(c.id || '').trim().toUpperCase());
-    const hasMeterInput = m && (m.isRecorded || (m.meterKini !== undefined && m.meterKini !== c.meterAwal));
-    const meterKiniVal = hasMeterInput ? m!.meterKini : '""';
+    const m = meterMap.get(String(c.id || '').trim().toUpperCase());
+    const rawMeterKini = m ? Number(m.meterKini) : NaN;
+    const hasMeterInput = Boolean(
+      m && Number.isFinite(rawMeterKini) && (m.isRecorded || rawMeterKini !== toFiniteNumber(c.meterAwal))
+    );
+    const meterKiniVal = hasMeterInput ? rawMeterKini : '""';
     const tarifVal = hasMeterInput ? resolveMeterTarif({ ...m, isRecorded: true }, settings.tarifDefault) : '"=SETTING!$B$1"';
     const tunggakanLaluVal = hasMeterInput
-      ? (Number(m!.tunggakanLalu) || 0)
+      ? toFiniteNumber(m!.tunggakanLalu)
       : `"=IFERROR(VLOOKUP(A${rowNum};'DATA PELANGGAN'!$A$2:$E;4;FALSE); 0)"`;
     return `    [
       "${cleanId}",
@@ -167,7 +186,7 @@ export function generateSetupGsCode(
     const catatan = t.isCancelled
       ? `Dibatalkan: ${t.cancelReason || t.keterangan || ''}`
       : (t.keterangan || '');
-    return `    ["${escapeSafeGsCell(t.noTransaksi)}", "${escapeSafeGsCell(formattedDate)}", "${escapeSafeGsCell(t.idPelanggan)}", "${escapeSafeGsCell(t.namaPelanggan)}", ${Number(t.jumlahBayar) || 0}, ${Number(t.sisaTunggakan) || 0}, "${escapeSafeGsCell(metodeCol)}", "${escapeSafeGsCell(t.kasir || 'Admin Air')}", "${escapeSafeGsCell(formattedDate)}", "", "${escapeSafeGsCell(catatan)}", ""]`;
+    return `    ["${escapeSafeGsCell(t.noTransaksi)}", "${escapeSafeGsCell(formattedDate)}", "${escapeSafeGsCell(t.idPelanggan)}", "${escapeSafeGsCell(t.namaPelanggan)}", ${toFiniteNumber(t.jumlahBayar)}, ${toFiniteNumber(t.sisaTunggakan)}, "${escapeSafeGsCell(metodeCol)}", "${escapeSafeGsCell(t.kasir || 'Admin Air')}", "${escapeSafeGsCell(formattedDate)}", "", "${escapeSafeGsCell(catatan)}", ""]`;
   });
 
   const pembayaranRows = exportTransactions.map(t => {
@@ -177,11 +196,13 @@ export function generateSetupGsCode(
     const ketCol = t.isCancelled
       ? `Dibatalkan: ${t.cancelReason || t.keterangan || ''}`
       : `${t.keterangan || 'Pembayaran Air'} (${t.kasir || 'Admin Air'})`;
-    return `    ["${escapeSafeGsCell(t.noTransaksi)}", "${escapeSafeGsCell(formatTanggal(t.tanggal) || t.tanggal)}", "${escapeSafeGsCell(t.idPelanggan)}", "${escapeSafeGsCell(t.namaPelanggan)}", ${Number(t.totalTagihan) || Number(t.jumlahBayar) || 0}, ${Number(t.jumlahBayar) || 0}, ${Number(t.sisaTunggakan) || 0}, "${escapeSafeGsCell(statusCol)}", "${escapeSafeGsCell(ketCol)}"]`;
+    const totalCol = toFiniteNumber(t.totalTagihan) || toFiniteNumber(t.jumlahBayar);
+    return `    ["${escapeSafeGsCell(t.noTransaksi)}", "${escapeSafeGsCell(formatTanggal(t.tanggal) || t.tanggal)}", "${escapeSafeGsCell(t.idPelanggan)}", "${escapeSafeGsCell(t.namaPelanggan)}", ${totalCol}, ${toFiniteNumber(t.jumlahBayar)}, ${toFiniteNumber(t.sisaTunggakan)}, "${escapeSafeGsCell(statusCol)}", "${escapeSafeGsCell(ketCol)}"]`;
   });
 
+  const rawLonjakan = Number(settings.batasLonjakan);
   const batasLonjakan =
-    Number(settings.batasLonjakan) > 0 ? Math.round(Number(settings.batasLonjakan)) : 40;
+    Number.isFinite(rawLonjakan) && rawLonjakan > 0 ? Math.round(rawLonjakan) : 40;
   const batasSelisihRekonsiliasi =
     typeof settings.batasSelisihRekonsiliasi === 'number' &&
     Number.isFinite(settings.batasSelisihRekonsiliasi) &&
@@ -190,7 +211,7 @@ export function generateSetupGsCode(
       : 50000;
 
   let code = setupRaw
-    .replace(/\["Tarif Default",\s*\d+\]/, () => `["Tarif Default", ${Number(settings.tarifDefault) || 0}]`)
+    .replace(/\["Tarif Default",\s*\d+\]/, () => `["Tarif Default", ${toFiniteNumber(settings.tarifDefault)}]`)
     .replace(/\["Nama Usaha",\s*"[^"]*"\]/, () => `["Nama Usaha", "${escapeGsString(settings.namaUsaha)}"]`)
     .replace(/\["Periode Aktif",\s*[^\]]+\]/, () => `["Periode Aktif", "${escapeGsString(cleanPeriode)}"]`)
     .replace(/\["Alamat Usaha",\s*"[^"]*"\]/, () => `["Alamat Usaha", "${escapeGsString(settings.alamatUsaha)}"]`)

@@ -76,7 +76,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
     enforceOnlineGrace: boolean
   ): Promise<AuthSessionUser | null> => {
     const target = localUsers.find(
-      (u) => u.username.trim().toLowerCase() === cleanUser.toLowerCase()
+      (u) => String(u?.username || '').trim().toLowerCase() === cleanUser.toLowerCase()
     );
     if (!target) return null;
     if (enforceOnlineGrace) {
@@ -202,6 +202,10 @@ export const LoginView: React.FC<LoginViewProps> = ({
         },
         passwordHash
       );
+    } catch (err) {
+      setErrorMessage(
+        (err as Error)?.message || 'Gagal menyiapkan akun lokal di browser ini.'
+      );
     } finally {
       setIsSubmitting(false);
     }
@@ -240,7 +244,13 @@ export const LoginView: React.FC<LoginViewProps> = ({
 
         const data = await res.json();
         if (data && data.success && data.user) {
-          const passwordHash = await hashPasswordLocal(password);
+          let passwordHash: string | undefined;
+          try {
+            passwordHash = await hashPasswordLocal(password);
+          } catch {
+            // Browser tanpa Web Crypto (mis. HTTP non-localhost): lanjutkan login online tanpa menyimpan verifier lokal
+            passwordHash = undefined;
+          }
           onLoginSuccess(
             {
               id: String(data.user.id || 'U001'),
@@ -654,6 +664,7 @@ export const LoginView: React.FC<LoginViewProps> = ({
               <>
                 <button
                   type="button"
+                  aria-expanded={showManualInstallGuide}
                   onClick={() => setShowManualInstallGuide((prev) => !prev)}
                   className="w-full bg-slate-800/80 hover:bg-slate-700 text-slate-300 border border-slate-700 font-medium py-2.5 px-4 rounded-xl transition-colors flex items-center justify-center gap-2 text-xs cursor-pointer"
                 >

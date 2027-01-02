@@ -57,7 +57,7 @@ export const Navigation: React.FC<NavigationProps> = ({
       label: 'Pelanggan',
       mobileLabel: 'Pelanggan',
       icon: Users,
-      badgeCount: unpaidCount > 0 ? unpaidCount : undefined
+      badgeCount: Number.isFinite(unpaidCount) && unpaidCount > 0 ? unpaidCount : undefined
     },
     {
       id: 'input_meter',
@@ -115,7 +115,7 @@ export const Navigation: React.FC<NavigationProps> = ({
     <>
       {/* Desktop Left Sidebar */}
       <aside className="hidden md:flex md:flex-col w-60 lg:w-64 shrink-0 border-r border-slate-800 bg-slate-900/95 sticky top-[65px] h-[calc(100vh-65px)] justify-between">
-        <nav className="p-3 space-y-1 overflow-y-auto">
+        <nav aria-label="Navigasi utama" className="p-3 space-y-1 overflow-y-auto">
           <p className="px-3 pt-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
             Menu Utama
           </p>
@@ -129,6 +129,7 @@ export const Navigation: React.FC<NavigationProps> = ({
               <button
                 key={item.id}
                 type="button"
+                aria-current={isActive ? 'page' : undefined}
                 onClick={() => onSelectTab(item.id)}
                 className={`w-full flex items-center justify-between gap-2.5 px-3 py-2.5 rounded-xl text-sm font-medium whitespace-nowrap transition-colors cursor-pointer ${
                   isActive
@@ -167,6 +168,7 @@ export const Navigation: React.FC<NavigationProps> = ({
 
       {/* Mobile Bottom Fixed Navigation */}
       <nav
+        aria-label="Navigasi seluler"
         className={`md:hidden fixed bottom-0 left-0 right-0 z-50 bg-slate-900/95 backdrop-blur-lg border-t border-slate-800 px-1.5 py-1 grid ${
           mobileBottomItems.length === 5 ? 'grid-cols-5' : 'grid-cols-6'
         } gap-0.5`}
@@ -181,6 +183,7 @@ export const Navigation: React.FC<NavigationProps> = ({
             <button
               key={item.id}
               type="button"
+              aria-current={isActive ? 'page' : undefined}
               onClick={() => onSelectTab(item.id)}
               className={`min-h-[48px] flex flex-col items-center justify-center gap-1 rounded-xl px-1 py-1 transition-colors cursor-pointer ${
                 isActive ? 'text-cyan-400 bg-cyan-500/10' : 'text-slate-400 hover:text-slate-200'

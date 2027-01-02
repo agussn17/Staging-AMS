@@ -99,11 +99,15 @@ export const PaymentRevisionModal: React.FC<PaymentRevisionModalProps> = ({
   const isClosedPeriod = Boolean(txMonthKey && activeMonthKey && txMonthKey < activeMonthKey);
   const minReasonLen = isClosedPeriod ? 15 : 5;
 
-  const oldBayar = Number(transaction.jumlahBayar) || 0;
-  const txTotalTagihan = Math.max(0, Number(transaction.totalTagihan) || 0);
+  const toNonNegFinite = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? Math.max(0, n) : 0;
+  };
+  const oldBayar = toNonNegFinite(transaction.jumlahBayar);
+  const txTotalTagihan = toNonNegFinite(transaction.totalTagihan);
   const effectiveTxTotal = txTotalTagihan > 0
     ? txTotalTagihan
-    : oldBayar + Math.max(0, Number(transaction.sisaTunggakan) || 0);
+    : oldBayar + toNonNegFinite(transaction.sisaTunggakan);
   const hasCustomerBalance = customerBalance !== undefined && Number.isFinite(customerBalance);
   const maxBayar = hasCustomerBalance
     ? Math.min(effectiveTxTotal, oldBayar + Math.max(0, Number(customerBalance)))

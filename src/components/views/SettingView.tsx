@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Settings,
   Save,
@@ -268,9 +268,42 @@ export const SettingView: React.FC<SettingViewProps> = ({
     setWebAppUrlInput(syncConfig.webAppUrl || '');
   }, [syncConfig.webAppUrl]);
 
+  const savedTimerRef = useRef<number | null>(null);
+  const userFeedbackTimerRef = useRef<number | null>(null);
+
+  const scheduleSavedBannerReset = () => {
+    if (savedTimerRef.current !== null) {
+      window.clearTimeout(savedTimerRef.current);
+    }
+    savedTimerRef.current = window.setTimeout(() => {
+      savedTimerRef.current = null;
+      setSavedSuccess(false);
+    }, 3000);
+  };
+
+  const scheduleUserFeedbackReset = () => {
+    if (userFeedbackTimerRef.current !== null) {
+      window.clearTimeout(userFeedbackTimerRef.current);
+    }
+    userFeedbackTimerRef.current = window.setTimeout(() => {
+      userFeedbackTimerRef.current = null;
+      setUserFeedback(null);
+    }, 4000);
+  };
+
   useEffect(() => {
     const intervalId = window.setInterval(() => setActivityClock(Date.now()), 60_000);
-    return () => window.clearInterval(intervalId);
+    return () => {
+      window.clearInterval(intervalId);
+      if (savedTimerRef.current !== null) {
+        window.clearTimeout(savedTimerRef.current);
+        savedTimerRef.current = null;
+      }
+      if (userFeedbackTimerRef.current !== null) {
+        window.clearTimeout(userFeedbackTimerRef.current);
+        userFeedbackTimerRef.current = null;
+      }
+    };
   }, []);
 
   const periodActiveTransactions = useMemo(
@@ -313,7 +346,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
     );
     setChangeReason('');
     setSavedSuccess(true);
-    setTimeout(() => setSavedSuccess(false), 3000);
+    scheduleSavedBannerReset();
     onShowToast?.('Pengaturan sistem berhasil disimpan.', 'success', 'Tersimpan');
   };
 
@@ -403,7 +436,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
       setNewRole('petugas');
       setUserFeedback({ type: 'success', message: result.message });
       onShowToast?.(result.message, 'success', 'Pengguna Ditambahkan');
-      setTimeout(() => setUserFeedback(null), 4000);
+      scheduleUserFeedbackReset();
     } else {
       setUserFeedback({ type: 'error', message: result.message });
     }
@@ -453,7 +486,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
       setEditPassword('');
       setUserFeedback({ type: 'success', message: result.message });
       onShowToast?.(result.message, 'success', 'Pengguna Diperbarui');
-      setTimeout(() => setUserFeedback(null), 4000);
+      scheduleUserFeedbackReset();
     } else {
       setEditModalError(result.message);
     }
@@ -469,7 +502,7 @@ export const SettingView: React.FC<SettingViewProps> = ({
     if (result.success) {
       setUserFeedback({ type: 'success', message: result.message });
       onShowToast?.(result.message, 'success', 'Pengguna Dihapus');
-      setTimeout(() => setUserFeedback(null), 4000);
+      scheduleUserFeedbackReset();
     } else {
       setUserFeedback({ type: 'error', message: result.message });
       onShowToast?.(result.message, 'error', 'Gagal Menghapus');

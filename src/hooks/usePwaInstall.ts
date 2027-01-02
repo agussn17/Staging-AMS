@@ -93,19 +93,22 @@ export function usePwaInstall() {
       deferredPrompt ?? (typeof window !== 'undefined' ? window.__deferredInstallPrompt ?? null : null);
     if (!promptEvent) return false;
 
-    await promptEvent.prompt();
-    const { outcome } = await promptEvent.userChoice;
-
-    if (typeof window !== 'undefined') {
-      window.__deferredInstallPrompt = null;
+    try {
+      await promptEvent.prompt();
+      const { outcome } = await promptEvent.userChoice;
+      if (outcome === 'accepted') {
+        setIsInstalled(true);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    } finally {
+      if (typeof window !== 'undefined') {
+        window.__deferredInstallPrompt = null;
+      }
+      setDeferredPrompt(null);
     }
-    setDeferredPrompt(null);
-
-    if (outcome === 'accepted') {
-      setIsInstalled(true);
-      return true;
-    }
-    return false;
   }, [deferredPrompt]);
 
   return {

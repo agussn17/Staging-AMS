@@ -12,14 +12,15 @@ export interface BulkParseResult {
 }
 
 export function getNextCustomerId(customers: Customer[], offset = 0): string {
+  const safeOffset = Number.isFinite(offset) ? Math.trunc(offset) : 0;
   const existingNums = customers
     .map(c => {
-      const match = c.id.match(/\d+/);
+      const match = String(c?.id || '').match(/\d+/);
       return match ? parseInt(match[0], 10) : 0;
     })
     .filter(n => !isNaN(n));
   const maxNum = existingNums.length > 0 ? Math.max(...existingNums) : 0;
-  return `A${String(maxNum + 1 + offset).padStart(3, '0')}`;
+  return `A${String(Math.max(1, maxNum + 1 + safeOffset)).padStart(3, '0')}`;
 }
 
 /**
@@ -157,10 +158,10 @@ export function parseBulkCustomersText(
   customers: Customer[],
   isReplaceMode = false
 ): BulkParseResult {
-  const rawLines = text.split(/\r?\n/);
+  const rawLines = String(text ?? '').split(/\r?\n/);
   const parsed: Customer[] = [];
   const errors: BulkParseError[] = [];
-  const existingIds = new Set(customers.map(c => c.id.trim().toUpperCase()));
+  const existingIds = new Set(customers.map(c => String(c?.id || '').trim().toUpperCase()).filter(Boolean));
   const seenIds = new Set<string>();
   const reservedIds = new Set<string>(isReplaceMode ? [] : Array.from(existingIds));
 
@@ -317,6 +318,14 @@ export function parseBulkCustomersText(
           line: lineNumber,
           raw: line,
           message: `Nominal tunggakan "${trimmedTunggakan}" tidak boleh negatif.`
+        });
+        continue;
+      }
+      if (parsedTunggakan > 999_999_999) {
+        errors.push({
+          line: lineNumber,
+          raw: line,
+          message: `Nominal tunggakan "${trimmedTunggakan}" melebihi batas maksimum (999.999.999).`
         });
         continue;
       }

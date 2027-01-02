@@ -20,6 +20,12 @@ import { PaymentRevisionModal } from '../modals/PaymentRevisionModal';
 import { RevisionLogModal } from '../modals/RevisionLogModal';
 import { useModalDialog } from '../../hooks/useModalDialog';
 
+const toFiniteNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const toNonNegFinite = (value: unknown): number => Math.max(0, toFiniteNumber(value));
+
 export function resolveReceiptMeterContext(
   tx: PaymentTransaction,
   meterRecords: MeterRecord[],
@@ -116,9 +122,10 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
       }));
   }, [transactions, activeMonthKey]);
 
-  const effectiveMonthKey = selectedMonthKey === 'ACTIVE'
+  const effectiveSelectValue = selectedMonthKey === 'ALL' && !isAdmin ? 'ACTIVE' : selectedMonthKey;
+  const effectiveMonthKey = effectiveSelectValue === 'ACTIVE'
     ? activeMonthKey
-    : (selectedMonthKey === 'ALL' && isAdmin ? null : (selectedMonthKey === 'ALL' ? activeMonthKey : selectedMonthKey));
+    : (effectiveSelectValue === 'ALL' ? null : effectiveSelectValue);
 
   const periodScopedTransactions = useMemo(() => {
     const nonRevisionLogs = transactions.filter(t => !isRevisionLogMethod(t.metode));
@@ -131,10 +138,11 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
   const cancelledTransactions = periodScopedTransactions.filter(t => t.isCancelled);
 
   const filteredTransactions = periodScopedTransactions.filter(t => {
+    const q = searchTerm.toLowerCase();
     const matchesSearch =
-      t.noTransaksi.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.idPelanggan.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      t.namaPelanggan.toLowerCase().includes(searchTerm.toLowerCase());
+      String(t.noTransaksi || '').toLowerCase().includes(q) ||
+      String(t.idPelanggan || '').toLowerCase().includes(q) ||
+      String(t.namaPelanggan || '').toLowerCase().includes(q);
     const matchesMetode =
       metodeFilter === 'ALL' || String(t.metode || '').toUpperCase() === metodeFilter.toUpperCase();
 
@@ -149,10 +157,10 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
   // Calculate cash in from active transactions only (within selected period)
   const totalDiterima = filteredTransactions
     .filter(t => !t.isCancelled)
-    .reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+    .reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
 
   const selectedPeriodLabel =
-    selectedMonthKey === 'ALL'
+    effectiveSelectValue === 'ALL'
       ? 'Semua Bulan'
       : effectiveMonthKey
       ? keyToPeriodName(effectiveMonthKey)
@@ -260,6 +268,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
         <div className="flex items-center gap-2.5">
           {isAdmin && onOpenReconciliation && (
             <button
+              type="button"
               onClick={onOpenReconciliation}
               className="flex items-center gap-1.5 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
               title="Cek selisih kas fisik vs sistem"
@@ -270,6 +279,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
           )}
 
           <button
+            type="button"
             onClick={() => setIsLogModalOpen(true)}
             className="flex items-center gap-1.5 bg-slate-900 hover:bg-slate-800 text-slate-200 border border-slate-700 px-3 py-2 rounded-xl text-xs font-semibold transition-colors cursor-pointer"
           >
@@ -316,7 +326,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
           <div className="flex items-center gap-1.5 bg-slate-800/90 border border-slate-700 rounded-xl px-3 py-2 text-xs">
             <Calendar className="w-3.5 h-3.5 text-cyan-400 shrink-0" />
             <select
-              value={selectedMonthKey}
+              value={effectiveSelectValue}
               onChange={(e) => setSelectedMonthKey(e.target.value)}
               className="bg-transparent text-slate-100 font-semibold outline-none cursor-pointer"
             >
@@ -361,6 +371,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
           {/* Status Tabs */}
           <div className="flex items-center gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 overflow-x-auto">
             <button
+              type="button"
               onClick={() => setStatusFilter('ALL')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                 statusFilter === 'ALL' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
@@ -369,6 +380,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
               Semua ({periodScopedTransactions.length})
             </button>
             <button
+              type="button"
               onClick={() => setStatusFilter('AKTIF')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                 statusFilter === 'AKTIF' ? 'bg-emerald-600/30 text-emerald-300 font-bold' : 'text-slate-400 hover:text-white'
@@ -378,6 +390,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
             </button>
             {revisedTransactions.length > 0 && (
               <button
+                type="button"
                 onClick={() => setStatusFilter('DIREVISI')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                   statusFilter === 'DIREVISI' ? 'bg-amber-500/30 text-amber-300 font-bold' : 'text-slate-400 hover:text-white'
@@ -388,6 +401,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
             )}
             {cancelledTransactions.length > 0 && (
               <button
+                type="button"
                 onClick={() => setStatusFilter('DIBATALKAN')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap transition-colors ${
                   statusFilter === 'DIBATALKAN' ? 'bg-rose-500/30 text-rose-300 font-bold' : 'text-slate-400 hover:text-white'
@@ -401,6 +415,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
           {/* Metode filter */}
           <div className="flex items-center gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 overflow-x-auto">
             <button
+              type="button"
               onClick={() => setMetodeFilter('ALL')}
               className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                 metodeFilter === 'ALL' ? 'bg-slate-700 text-white' : 'text-slate-400'
@@ -409,6 +424,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
               Semua Metode
             </button>
             <button
+              type="button"
               onClick={() => setMetodeFilter('Tunai')}
               className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                 metodeFilter === 'Tunai' ? 'bg-cyan-500/20 text-cyan-300' : 'text-slate-400'
@@ -417,6 +433,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
               Tunai
             </button>
             <button
+              type="button"
               onClick={() => setMetodeFilter('Transfer')}
               className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                 metodeFilter === 'Transfer' ? 'bg-purple-500/20 text-purple-300' : 'text-slate-400'
@@ -425,6 +442,7 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
               Transfer
             </button>
             <button
+              type="button"
               onClick={() => setMetodeFilter('PENYESUAIAN')}
               className={`px-2.5 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap ${
                 metodeFilter === 'PENYESUAIAN' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'
@@ -478,14 +496,15 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
                           </span>
                           <div className="flex items-center gap-1">
                             {isRevised && (
-                              <span
+                              <button
+                                type="button"
                                 onClick={() => handleOpenRevision(t)}
                                 className="cursor-pointer text-[9px] font-bold bg-amber-500/20 text-amber-300 border border-amber-500/40 px-1.5 py-0.2 rounded hover:bg-amber-500/30 transition-colors inline-flex items-center gap-0.5"
                                 title={`Direvisi ${t.revisionCount || 1}x: ${t.lastRevisionReason || ''}`}
                               >
                                 <Edit3 className="w-2.5 h-2.5" />
                                 <span>Direvisi</span>
-                              </span>
+                              </button>
                             )}
                             {isCancelled && (
                               <span className="text-[9px] font-bold bg-rose-500/20 text-rose-300 border border-rose-500/30 px-1.5 py-0.2 rounded inline-flex items-center gap-0.5">
@@ -531,9 +550,11 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
                           {/* Revisi button (Admin only) */}
                           {isAdmin && !isCancelled && (
                             <button
+                              type="button"
                               onClick={() => handleOpenRevision(t)}
                               className="p-2 sm:p-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 transition-colors"
                               title="Revisi Nominal / Kasir / Keterangan"
+                              aria-label={`Revisi transaksi ${t.noTransaksi}`}
                             >
                               <Edit3 className="w-3.5 h-3.5" />
                             </button>
@@ -542,9 +563,11 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
                           {/* Quick Cancel button (Admin only) */}
                           {isAdmin && !isCancelled && (
                             <button
+                              type="button"
                               onClick={() => handleOpenCancelPrompt(t)}
                               className="p-2 sm:p-1.5 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 text-rose-400 border border-rose-500/30 transition-colors"
                               title="Batalkan Transaksi (Void)"
+                              aria-label={`Batalkan transaksi ${t.noTransaksi}`}
                             >
                               <Ban className="w-3.5 h-3.5" />
                             </button>
@@ -552,20 +575,24 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
 
                           {/* Print Receipt */}
                           <button
+                            type="button"
                             onClick={() => onPrintReceipt(t)}
                             disabled={isCancelled}
                             className="p-2 sm:p-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             title="Cetak Ulang Kwitansi"
+                            aria-label={`Cetak ulang kwitansi ${t.noTransaksi}`}
                           >
                             <Printer className="w-3.5 h-3.5" />
                           </button>
 
                           {/* Send WhatsApp */}
                           <button
+                            type="button"
                             onClick={() => handleSendWA(t)}
                             disabled={isCancelled}
                             className="p-2 sm:p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
                             title="Kirim Bukti WA"
+                            aria-label={`Kirim bukti WhatsApp ${t.noTransaksi}`}
                           >
                             <Send className="w-3.5 h-3.5" />
                           </button>
@@ -689,9 +716,9 @@ export const RiwayatPembayaranView: React.FC<RiwayatPembayaranViewProps> = ({
           if (!selectedTx) return undefined;
           const targetUpper = String(selectedTx.idPelanggan || '').trim().toUpperCase();
           const m = meterRecords.find(item => String(item.id || '').trim().toUpperCase() === targetUpper);
-          if (m !== undefined) return Math.max(0, Number(m.sisaTagihan) || 0);
+          if (m !== undefined) return toNonNegFinite(m.sisaTagihan);
           const c = customers.find(item => String(item.id || '').trim().toUpperCase() === targetUpper);
-          if (c !== undefined) return Math.max(0, Number(c.tunggakan) || 0);
+          if (c !== undefined) return toNonNegFinite(c.tunggakan);
           return undefined;
         })()}
         settings={settings}

@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import {
   Gauge,
   Search,
@@ -130,9 +130,17 @@ export const InputMeterView: React.FC<InputMeterViewProps> = ({
   const [isRevisionModalOpen, setIsRevisionModalOpen] = useState(false);
   const [isLogModalOpen, setIsLogModalOpen] = useState(false);
 
+  const meterRecordById = useMemo(() => {
+    const map = new Map<string, MeterRecord>();
+    meterRecords.forEach(rec => {
+      const key = normalizeCustomerId(rec.id);
+      if (key && !map.has(key)) map.set(key, rec);
+    });
+    return map;
+  }, [meterRecords]);
   const selectedCustomerKey = normalizeCustomerId(selectedCustomerId);
   const activeCustomer = customers.find(c => normalizeCustomerId(c.id) === selectedCustomerKey);
-  const activeMeterRecord = meterRecords.find(m => normalizeCustomerId(m.id) === selectedCustomerKey);
+  const activeMeterRecord = meterRecordById.get(selectedCustomerKey);
 
   const [inputMeterKini, setInputMeterKini] = useState<string>(
     activeMeterRecord && activeMeterRecord.isRecorded ? String(activeMeterRecord.meterKini) : ''
@@ -664,7 +672,7 @@ export const InputMeterView: React.FC<InputMeterViewProps> = ({
                   <option value="">Pelanggan tidak ditemukan</option>
                 ) : (
                   filteredCustomerOptions.map((c) => {
-                    const m = meterRecords.find(rec => rec.id === c.id);
+                    const m = meterRecordById.get(normalizeCustomerId(c.id));
                     const isDone = m?.isRecorded;
                     const isRev = m?.isRevised;
                     return (

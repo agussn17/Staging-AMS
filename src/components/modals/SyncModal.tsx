@@ -16,7 +16,7 @@ import {
   Radio
 } from 'lucide-react';
 import { ArchivedPeriodReport, GoogleSyncConfig, Customer, MeterRecord, PaymentTransaction, SystemSettings, UserRole } from '../../types';
-import { copyTextToClipboard, formatPeriode, formatTanggal, formatRupiah, isValidGasWebAppUrl, resolveMeterTarif } from '../../utils/formatters';
+import { copyTextToClipboard, formatPeriode, formatTanggal, formatRupiah, isRevisionLogMethod, isValidGasWebAppUrl, resolveMeterTarif } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
 import { canApplySnapshotResponse, flushOfflineActions, hasAnyPendingOfflineActions, isSnapshotUnstableResponse } from '../../utils/offlineSync';
 import { useModalDialog } from '../../hooks/useModalDialog';
@@ -114,6 +114,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
   const latestAuthTokenRef = useRef(authToken);
   latestAuthTokenRef.current = authToken;
   const activeAbortControllerRef = useRef<AbortController | null>(null);
+  const copiedScriptTimerRef = useRef<number | null>(null);
   const requestSeqRef = useRef(0);
 
   const abortActiveRequest = () => {
@@ -130,6 +131,10 @@ export const SyncModal: React.FC<SyncModalProps> = ({
     return () => {
       isMountedRef.current = false;
       abortActiveRequest();
+      if (copiedScriptTimerRef.current !== null) {
+        window.clearTimeout(copiedScriptTimerRef.current);
+        copiedScriptTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -147,18 +152,19 @@ export const SyncModal: React.FC<SyncModalProps> = ({
     wasOpenRef.current = isOpen;
   }, [isOpen, syncConfig.webAppUrl]);
 
-  useModalDialog(isOpen, onClose, isLoading);
+  const dialogRef = useModalDialog(isOpen, onClose, isLoading);
 
   if (!isOpen) return null;
 
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
   const activePeriodTransactions = filterTransactionsByPeriod(transactions, displayPeriode)
-    .filter(
-      t =>
-        !t.isCancelled &&
-        !['REVISI METER', 'REVISI PEMBAYARAN'].includes(String(t.metode || '').toUpperCase())
-    );
-  const totalKas = activePeriodTransactions.reduce((sum, t) => sum + (t.jumlahBayar || 0), 0);
+    .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode));
+  const toFiniteNumber = (val: unknown): number => {
+    const n = Number(val);
+    return Number.isFinite(n) ? n : 0;
+  };
+  const toNonNegFinite = (val: unknown): number => Math.max(0, toFiniteNumber(val));
+  const totalKas = activePeriodTransactions.reduce((sum, t) => sum + toFiniteNumber(t.jumlahBayar), 0);
 
   const handleCopyScript = async (target: 'setup' | 'code' | 'api' | 'migrasi') => {
     try {
@@ -179,7 +185,13 @@ export const SyncModal: React.FC<SyncModalProps> = ({
       const ok = await copyTextToClipboard(code);
       if (ok) {
         setCopiedScript(target);
-        setTimeout(() => setCopiedScript(null), 2500);
+        if (copiedScriptTimerRef.current !== null) {
+          window.clearTimeout(copiedScriptTimerRef.current);
+        }
+        copiedScriptTimerRef.current = window.setTimeout(() => {
+          copiedScriptTimerRef.current = null;
+          setCopiedScript(null);
+        }, 2500);
       }
     } finally {
       setLoadingScript(null);
@@ -444,28 +456,42 @@ export const SyncModal: React.FC<SyncModalProps> = ({
       message: 'Sedang mengunggah data aplikasi ke Google Spreadsheet...'
     });
 
+    const normalizeId = (raw: unknown) => String(raw ?? '').trim().toUpperCase();
     const normalizedCustomers = customers.map(c => {
-      const cleanTunggakan = Math.max(0, Number(c.tunggakan) || 0);
+      const cleanTunggakan = toNonNegFinite(c.tunggakan);
       return {
         ...c,
-        meterAwal: Number(c.meterAwal) || 0,
+        meterAwal: toFiniteNumber(c.meterAwal),
         tunggakan: cleanTunggakan,
         status: (cleanTunggakan <= 0 ? 'LUNAS' : 'BELUM LUNAS') as 'LUNAS' | 'BELUM LUNAS'
       };
     });
 
-    const customerMap = new Map(normalizedCustomers.map(c => [c.id, c]));
+    const customerMap = new Map<string, (typeof normalizedCustomers)[number]>();
+    normalizedCustomers.forEach(c => {
+      const key = normalizeId(c.id);
+      if (key && !customerMap.has(key)) customerMap.set(key, c);
+    });
 
     const normalizedMeterRecords = meterRecords.map(m => {
-      const cust = customerMap.get(m.id);
-      const meterLalu = Number(m.meterLalu) || 0;
-      const meterKini = Number(m.meterKini) || meterLalu;
-      const pemakaian = Math.max(0, m.pemakaian !== undefined ? Number(m.pemakaian) : meterKini - meterLalu);
+      const cust = customerMap.get(normalizeId(m.id));
+      const meterLalu = toFiniteNumber(m.meterLalu);
+      const meterKini = m.meterKini !== undefined && m.meterKini !== null && Number.isFinite(Number(m.meterKini))
+        ? Number(m.meterKini)
+        : meterLalu;
+      const pemakaian = Math.max(
+        0,
+        m.pemakaian !== undefined && m.pemakaian !== null && Number.isFinite(Number(m.pemakaian))
+          ? Number(m.pemakaian)
+          : meterKini - meterLalu
+      );
       const tarif = resolveMeterTarif(m, settings.tarifDefault);
-      const biayaAir = m.biayaAir !== undefined ? Number(m.biayaAir) : pemakaian * tarif;
-      const tunggakanLalu = Number(m.tunggakanLalu) || 0;
-      const totalTagihan = Math.max(Number(m.totalTagihan) || 0, biayaAir + tunggakanLalu);
-      const terbayar = Number(m.terbayar) || 0;
+      const biayaAir = m.biayaAir !== undefined && m.biayaAir !== null && Number.isFinite(Number(m.biayaAir))
+        ? Number(m.biayaAir)
+        : pemakaian * tarif;
+      const tunggakanLalu = toFiniteNumber(m.tunggakanLalu);
+      const totalTagihan = Math.max(toNonNegFinite(m.totalTagihan), biayaAir + tunggakanLalu);
+      const terbayar = toNonNegFinite(m.terbayar);
       let sisaTagihan = Math.max(0, totalTagihan - terbayar);
 
       if (cust && cust.status === 'LUNAS' && cust.tunggakan <= 0 && (terbayar > 0 || totalTagihan === 0 || m.status === 'LUNAS')) {
@@ -600,6 +626,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
   };
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto"
@@ -642,6 +669,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
         {/* Tab Selector */}
         <div className="flex border-b border-slate-800 bg-slate-900/60 px-5 pt-3 gap-2">
           <button
+            type="button"
             onClick={() => setActiveMode('sync')}
             className={`pb-2.5 px-3 text-xs font-semibold flex items-center gap-1.5 border-b-2 transition-all ${
               activeMode === 'sync'
@@ -653,6 +681,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
             <span>Aksi Sinkronisasi Langsung</span>
           </button>
           <button
+            type="button"
             onClick={() => setActiveMode('guide')}
             className={`pb-2.5 px-3 text-xs font-semibold flex items-center gap-1.5 border-b-2 transition-all ${
               activeMode === 'guide'
@@ -715,6 +744,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                     className="flex-1 bg-slate-950 border border-slate-700 focus:border-cyan-400 rounded-xl px-3.5 py-2 text-xs text-white outline-none font-mono"
                   />
                   <button
+                    type="button"
                     onClick={handleSaveUrl}
                     className="bg-slate-700 hover:bg-slate-600 text-white text-xs font-semibold px-4 py-2 rounded-xl transition-colors shrink-0"
                   >
@@ -740,6 +770,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                     </p>
                   </div>
                   <button
+                    type="button"
                     onClick={handlePullFromSheets}
                     disabled={isLoading}
                     className="w-full bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 text-white font-semibold py-2.5 px-3 rounded-xl text-xs flex items-center justify-center gap-2 shadow-md shadow-cyan-900/40 transition-all active:scale-95"
@@ -823,6 +854,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                     )}
                   </div>
                   <button
+                    type="button"
                     onClick={handlePushToSheets}
                     disabled={
                       isLoading ||
@@ -874,6 +906,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                   Belum sempat deploy Web App? Anda bisa mengunduh file spreadsheet secara instan:
                 </span>
                 <button
+                  type="button"
                   onClick={onDownloadSheet}
                   className="bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold px-3 py-1.5 rounded-lg flex items-center gap-1.5 transition-colors shrink-0 ml-2"
                 >
@@ -915,6 +948,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                   </div>
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
+                      type="button"
                       disabled={loadingScript !== null}
                       onClick={() => void handleCopyScript('setup')}
                       className="bg-slate-700 hover:bg-slate-600 text-cyan-300 border border-slate-600 text-[11px] font-semibold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -923,6 +957,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                       <span>{copiedScript === 'setup' ? 'Setup.gs Tersalin!' : loadingScript === 'setup' ? 'Memuat...' : 'Salin Setup.gs'}</span>
                     </button>
                     <button
+                      type="button"
                       disabled={loadingScript !== null}
                       onClick={() => void handleCopyScript('code')}
                       className="bg-slate-700 hover:bg-slate-600 text-cyan-300 border border-slate-600 text-[11px] font-semibold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -931,6 +966,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                       <span>{copiedScript === 'code' ? 'Code.gs Tersalin!' : loadingScript === 'code' ? 'Memuat...' : 'Salin Code.gs'}</span>
                     </button>
                     <button
+                      type="button"
                       disabled={loadingScript !== null}
                       onClick={() => void handleCopyScript('api')}
                       className="bg-cyan-600 hover:bg-cyan-500 text-white text-[11px] font-semibold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
@@ -939,6 +975,7 @@ export const SyncModal: React.FC<SyncModalProps> = ({
                       <span>{copiedScript === 'api' ? 'Api.gs Tersalin!' : loadingScript === 'api' ? 'Memuat...' : 'Salin Api.gs'}</span>
                     </button>
                     <button
+                      type="button"
                       disabled={loadingScript !== null}
                       onClick={() => void handleCopyScript('migrasi')}
                       className="bg-slate-700 hover:bg-slate-600 text-amber-300 border border-slate-600 text-[11px] font-semibold px-2.5 py-1 rounded-lg flex items-center gap-1 transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"

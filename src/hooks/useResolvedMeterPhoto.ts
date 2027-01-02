@@ -33,7 +33,7 @@ export function useResolvedMeterPhoto(
   authToken?: string,
   enabled = true
 ): ResolvedMeterPhoto {
-  const cleanRef = enabled && ref ? ref.trim() : '';
+  const cleanRef = enabled && typeof ref === 'string' ? ref.trim() : '';
   const isDrive = Boolean(cleanRef && isDrivePhotoRef(cleanRef));
   const isLegacy = Boolean(cleanRef && isLegacyDrivePhotoRef(cleanRef));
   const isOfflineIdb = Boolean(cleanRef && isOfflinePhotoRef(cleanRef));
@@ -71,8 +71,16 @@ export function useResolvedMeterPhoto(
       fetchPrivateMeterPhoto(targetRef, webAppUrl, authToken, controller.signal)
         .then((dataUrl) => {
           if (controller.signal.aborted) return;
+          const safeSrc = isSafeImageSrc(dataUrl);
+          if (!safeSrc) {
+            phaseRef.current = 'failed';
+            setSrc(undefined);
+            setError('Format foto dari server tidak valid atau tidak aman.');
+            setIsLoading(false);
+            return;
+          }
           phaseRef.current = 'done';
-          setSrc(dataUrl);
+          setSrc(safeSrc);
           setIsLoading(false);
         })
         .catch((err: any) => {
@@ -118,10 +126,18 @@ export function useResolvedMeterPhoto(
         .then((dataUrl) => {
           if (cancelled) return;
           if (dataUrl) {
-            phaseRef.current = 'done';
-            setSrc(isSafeImageSrc(dataUrl));
-            setIsLoading(false);
-            setError('');
+            const safeSrc = isSafeImageSrc(dataUrl);
+            if (safeSrc) {
+              phaseRef.current = 'done';
+              setSrc(safeSrc);
+              setIsLoading(false);
+              setError('');
+            } else {
+              phaseRef.current = 'failed';
+              setSrc(undefined);
+              setIsLoading(false);
+              setError('Format foto offline tidak valid atau tidak aman.');
+            }
           } else {
             phaseRef.current = 'failed';
             setSrc(undefined);
@@ -142,10 +158,18 @@ export function useResolvedMeterPhoto(
     }
 
     if (!isDrive) {
-      phaseRef.current = 'done';
-      setSrc(isSafeImageSrc(cleanRef));
-      setIsLoading(false);
-      setError('');
+      const safeSrc = isSafeImageSrc(cleanRef);
+      if (safeSrc) {
+        phaseRef.current = 'done';
+        setSrc(safeSrc);
+        setIsLoading(false);
+        setError('');
+      } else {
+        phaseRef.current = 'failed';
+        setSrc(undefined);
+        setIsLoading(false);
+        setError('Sumber foto tidak valid atau tidak didukung.');
+      }
       return;
     }
 

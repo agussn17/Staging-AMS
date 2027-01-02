@@ -19,15 +19,16 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
   settings,
   onClose
 }) => {
-  useModalDialog(true, onClose);
+  const dialogRef = useModalDialog(true, onClose);
   const txMonthKey = getTxMonthKey(transaction);
   const activeMonthKey = periodNameToKey(formatPeriode(settings.periodeAktif) || settings.periodeAktif);
   const scopedMeterRecord = (!txMonthKey || !activeMonthKey || txMonthKey === activeMonthKey) ? meterRecord : undefined;
   const displayPeriode = (txMonthKey ? keyToPeriodName(txMonthKey) : '') || formatPeriode(settings.periodeAktif) || settings.periodeAktif;
   const resolvedTarif = resolveMeterTarif(scopedMeterRecord, settings.tarifDefault);
-  const tenderedAmount = Number(transaction.uangDiterima) || 0;
-  const hasOverpayment = tenderedAmount > (Number(transaction.jumlahBayar) || 0);
-  const changeAmount = hasOverpayment ? tenderedAmount - (Number(transaction.jumlahBayar) || 0) : 0;
+  const paidAmount = Number.isFinite(Number(transaction.jumlahBayar)) ? Number(transaction.jumlahBayar) : 0;
+  const tenderedAmount = Number.isFinite(Number(transaction.uangDiterima)) ? Number(transaction.uangDiterima) : 0;
+  const hasOverpayment = tenderedAmount > paidAmount;
+  const changeAmount = hasOverpayment ? tenderedAmount - paidAmount : 0;
   const [queueVersion, setQueueVersion] = useState(0);
   const [isOnline, setIsOnline] = useState(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
@@ -83,8 +84,10 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
+      aria-label="Kwitansi Pembayaran Air"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"
     >
       <div className="bg-slate-800 border border-slate-700 rounded-2xl w-full max-w-sm p-5 shadow-2xl relative">
@@ -109,7 +112,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
           {/* Header Struk */}
           <div className="text-center pb-2 border-b border-dashed border-slate-300">
             <h2 className="font-extrabold text-sm tracking-wide text-slate-900">
-              {settings.namaUsaha.toUpperCase()}
+              {String(settings.namaUsaha || '').toUpperCase()}
             </h2>
             <p className="text-[10px] text-slate-600">{settings.alamatUsaha}</p>
             <p className="text-[10px] text-slate-600">Kontak: {settings.kontakHp}</p>
@@ -205,6 +208,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
         {/* Buttons (Hidden during printing) */}
         <div className="grid grid-cols-2 gap-2 mt-4 no-print">
           <button
+            type="button"
             onClick={handlePrint}
             className="w-full bg-cyan-600 hover:bg-cyan-500 text-white font-semibold py-2.5 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/30 transition-all active:scale-95"
           >
@@ -213,6 +217,7 @@ export const ReceiptModal: React.FC<ReceiptModalProps> = ({
           </button>
 
           <button
+            type="button"
             onClick={handleSendWA}
             className="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-semibold py-2.5 px-3 rounded-xl text-xs flex items-center justify-center gap-1.5 shadow-md shadow-emerald-600/30 transition-all active:scale-95"
           >

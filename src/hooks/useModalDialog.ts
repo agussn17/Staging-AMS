@@ -3,9 +3,41 @@ import { useEffect, useRef } from 'react';
 const activeModalStack: symbol[] = [];
 let originalBodyOverflow: string | null = null;
 
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled]):not([type="hidden"])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])'
+].join(', ');
+
+export function getFocusableElements(container: HTMLElement | null): HTMLElement[] {
+  if (!container) return [];
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) => {
+    if (el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.tabIndex < 0) return false;
+    if (el.closest('[hidden], [inert], [aria-hidden="true"]')) return false;
+    return true;
+  });
+}
+
+export function getNextTrapFocusIndex(
+  currentIndex: number,
+  total: number,
+  shiftKey: boolean
+): number | null {
+  if (total <= 0) return null;
+  if (shiftKey) {
+    return currentIndex <= 0 ? total - 1 : null;
+  }
+  return currentIndex === -1 || currentIndex >= total - 1 ? 0 : null;
+}
+
 /**
- * Menangani penutupan modal teratas via tombol Escape, mengunci scroll body
- * selama ada modal aktif, dan mengembalikan fokus ke elemen sebelumnya saat ditutup.
+ * Menangani penutupan modal teratas via tombol Escape, menjebak fokus Tab/Shift+Tab
+ * di dalam dialogRef, mengunci scroll body selama ada modal aktif, dan mengembalikan
+ * fokus ke elemen sebelumnya saat ditutup.
  */
 export function useModalDialog(
   isOpen: boolean,
@@ -40,11 +72,48 @@ export function useModalDialog(
         ? document.activeElement
         : null;
 
+    // Pindahkan fokus ke elemen interaktif pertama di dalam modal bila fokus masih di luar
+    const container = dialogRef.current;
+    if (container && typeof document !== 'undefined' && !container.contains(document.activeElement)) {
+      const focusables = getFocusableElements(container);
+      if (focusables.length > 0 && typeof focusables[0].focus === 'function') {
+        try {
+          focusables[0].focus();
+        } catch {
+          // Abaikan jika elemen tidak dapat menerima fokus
+        }
+      }
+    }
+
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== 'Escape' || disabledRef.current) return;
       if (activeModalStack[activeModalStack.length - 1] !== modalId) return;
-      event.stopPropagation();
-      onCloseRef.current();
+
+      if (event.key === 'Escape') {
+        if (disabledRef.current) return;
+        event.stopPropagation();
+        onCloseRef.current();
+        return;
+      }
+
+      if (event.key === 'Tab') {
+        const currentContainer = dialogRef.current;
+        if (!currentContainer) return;
+        const focusables = getFocusableElements(currentContainer);
+        if (focusables.length === 0) {
+          event.preventDefault();
+          return;
+        }
+        const activeEl =
+          typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        const currentIndex = activeEl ? focusables.indexOf(activeEl) : -1;
+        const nextIndex = getNextTrapFocusIndex(currentIndex, focusables.length, event.shiftKey);
+        if (nextIndex !== null) {
+          event.preventDefault();
+          focusables[nextIndex].focus();
+        }
+      }
     };
 
     window.addEventListener('keydown', handleKeyDown);

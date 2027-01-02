@@ -901,7 +901,9 @@ export async function sendOrQueueActionWithResult(
         const authProbe = await readJsonSafely(res);
         if (authProbe?.authRequired) {
           const queuedRes = await enqueue();
-          window.dispatchEvent(new Event('auth-expired'));
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('auth-expired'));
+          }
           return {
             ...queuedRes,
             authRequired: true,
@@ -930,7 +932,9 @@ export async function sendOrQueueActionWithResult(
     }
     if (data?.authRequired) {
       const queuedRes = await enqueue();
-      window.dispatchEvent(new Event('auth-expired'));
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('auth-expired'));
+      }
       return {
         ...queuedRes,
         authRequired: true,
@@ -1367,7 +1371,11 @@ export function retryDeadLetterItem(target: { at: string; action: string }): boo
     retryableCount: 0
   });
   if (!saveOfflineQueue(queue)) return false;
-  trySaveDeadLetters(allDead);
+  if (!trySaveDeadLetters(allDead)) {
+    queue.pop();
+    saveOfflineQueue(queue, false);
+    return false;
+  }
   return true;
 }
 

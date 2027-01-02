@@ -61,12 +61,14 @@ export const Header: React.FC<HeaderProps> = ({
                   type="button"
                   onClick={onManualSync}
                   disabled={isSyncing}
+                  aria-label="Sinkronkan data terbaru dari server"
+                  aria-busy={isSyncing}
                   title="Sinkronkan data terbaru dari server"
                   className="p-1.5 sm:p-2 rounded-xl bg-slate-800/90 hover:bg-cyan-600/20 hover:border-cyan-500/40 text-cyan-400 border border-slate-700 transition-colors cursor-pointer disabled:opacity-60"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
                 </button>
-                {pendingSyncCount > 0 && (
+                {Number.isFinite(pendingSyncCount) && pendingSyncCount > 0 && (
                   <span
                     title={`${pendingSyncCount} aksi offline menunggu sinkronisasi`}
                     className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 text-[10px] font-bold tabular-nums leading-none"

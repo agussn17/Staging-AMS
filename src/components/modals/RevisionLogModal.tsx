@@ -164,7 +164,7 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
   const [activeTab, setActiveTab] = useState<'meter' | 'payment'>('meter');
   const [searchTerm, setSearchTerm] = useState('');
 
-  useModalDialog(isOpen, onClose);
+  const dialogRef = useModalDialog(isOpen, onClose);
 
   if (!isOpen) return null;
 
@@ -183,24 +183,26 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
     return Number.isFinite(direct) ? direct : 0;
   };
 
+  const q = searchTerm.toLowerCase();
   const filteredMeterRevisions = meterRevisions
     .filter(r =>
-      r.id.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.customerName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.alasan.toLowerCase().includes(searchTerm.toLowerCase())
+      String(r.id || '').toLowerCase().includes(q) ||
+      String(r.customerName || '').toLowerCase().includes(q) ||
+      String(r.alasan || '').toLowerCase().includes(q)
     )
     .sort((a, b) => parseTimestampMs(b.timestamp) - parseTimestampMs(a.timestamp));
 
   const filteredPaymentRevisions = paymentRevisions
     .filter(r =>
-      r.noTransaksi.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.namaPelanggan.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      r.alasan.toLowerCase().includes(searchTerm.toLowerCase())
+      String(r.noTransaksi || '').toLowerCase().includes(q) ||
+      String(r.namaPelanggan || '').toLowerCase().includes(q) ||
+      String(r.alasan || '').toLowerCase().includes(q)
     )
     .sort((a, b) => parseTimestampMs(b.timestamp) - parseTimestampMs(a.timestamp));
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
@@ -222,6 +224,7 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
             aria-label="Tutup log revisi"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors"
@@ -234,6 +237,7 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
         <div className="p-4 bg-slate-850 border-b border-slate-700 flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
           <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-slate-700">
             <button
+              type="button"
               onClick={() => setActiveTab('meter')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                 activeTab === 'meter'
@@ -245,6 +249,7 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
               <span>Koreksi Meter ({meterRevisions.length})</span>
             </button>
             <button
+              type="button"
               onClick={() => setActiveTab('payment')}
               className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
                 activeTab === 'payment'
@@ -392,6 +397,7 @@ export const RevisionLogModal: React.FC<RevisionLogModalProps> = ({
         {/* Footer */}
         <div className="p-4 bg-slate-900 border-t border-slate-700/80 flex justify-end">
           <button
+            type="button"
             onClick={onClose}
             className="px-4 py-2 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white"
           >

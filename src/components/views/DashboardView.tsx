@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Users,
   Droplets,
@@ -27,11 +27,74 @@ import {
   generateWhatsAppMessage,
   generateGroupSummaryWhatsApp,
   resolveMeterTarif,
+  isRevisionLogMethod,
   safeOpenWhatsApp,
   copyTextToClipboard
 } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
 import { TabKey } from '../Navigation';
+
+const toFiniteNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const toNonNegFinite = (value: unknown): number => Math.max(0, toFiniteNumber(value));
+
+export function computeDashboardKpis(
+  customers: Customer[],
+  meterRecords: MeterRecord[],
+  transactions: PaymentTransaction[],
+  displayPeriode: string
+) {
+  const activePeriodTransactions = filterTransactionsByPeriod(transactions, displayPeriode).filter(
+    t => !t.isCancelled && !isRevisionLogMethod(t.metode)
+  );
+  const meterMap = new Map<string, MeterRecord>();
+  meterRecords.forEach(m => {
+    const key = String(m.id || '').trim().toUpperCase();
+    if (key && !meterMap.has(key)) meterMap.set(key, m);
+  });
+  const customersWithSyncedDebt = customers.map(c => {
+    const m = meterMap.get(String(c.id || '').trim().toUpperCase());
+    const effectiveTunggakan = m ? toNonNegFinite(m.sisaTagihan) : toNonNegFinite(c.tunggakan);
+    return {
+      ...c,
+      tunggakan: effectiveTunggakan,
+      status: (effectiveTunggakan <= 0 ? 'LUNAS' : 'BELUM LUNAS') as 'LUNAS' | 'BELUM LUNAS'
+    };
+  });
+  const totalPelanggan = customersWithSyncedDebt.length;
+  const lunasCount = customersWithSyncedDebt.filter(c => c.status === 'LUNAS').length;
+  const belumLunasCount = customersWithSyncedDebt.filter(c => c.status === 'BELUM LUNAS').length;
+  const recordedMetersCount = customersWithSyncedDebt.filter(
+    c => Boolean(meterMap.get(String(c.id || '').trim().toUpperCase())?.isRecorded)
+  ).length;
+  const unrecordedMetersCount = Math.max(0, totalPelanggan - recordedMetersCount);
+  const totalPemakaian = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0);
+  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.biayaAir), 0);
+  const totalTagihanBerjalan = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+  const totalKasMasuk = activePeriodTransactions.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
+  const totalTunggakan = customersWithSyncedDebt.reduce((acc, c) => acc + c.tunggakan, 0);
+  const lunasPercentage = totalPelanggan > 0 ? Math.round((lunasCount / totalPelanggan) * 100) : 0;
+
+  return {
+    activePeriodTransactions,
+    meterMap,
+    customersWithSyncedDebt,
+    totalPelanggan,
+    lunasCount,
+    belumLunasCount,
+    recordedMetersCount,
+    unrecordedMetersCount,
+    totalPemakaian,
+    totalBiayaAir,
+    totalTagihanBerjalan,
+    totalKasMasuk,
+    totalTunggakan,
+    lunasPercentage
+  };
+}
 
 interface DashboardViewProps {
   settings: SystemSettings;
@@ -140,47 +203,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
-  const activePeriodTransactions = useMemo(() => {
-    return filterTransactionsByPeriod(transactions, displayPeriode).filter(t =>
-      !t.isCancelled && !['REVISI METER', 'REVISI PEMBAYARAN'].includes(String(t.metode || '').toUpperCase())
-    );
-  }, [transactions, displayPeriode]);
-
-  const meterMap = useMemo(() => {
-    const map = new Map<string, (typeof meterRecords)[number]>();
-    meterRecords.forEach(m => {
-      const key = String(m.id || '').trim().toUpperCase();
-      if (key && !map.has(key)) map.set(key, m);
-    });
-    return map;
-  }, [meterRecords]);
-
-  const customersWithSyncedDebt = useMemo(() => {
-    return customers.map(c => {
-      const m = meterMap.get(String(c.id || '').trim().toUpperCase());
-      const effectiveTunggakan = m ? Math.max(0, Number(m.sisaTagihan) || 0) : Math.max(0, Number(c.tunggakan) || 0);
-      return {
-        ...c,
-        tunggakan: effectiveTunggakan,
-        status: (effectiveTunggakan <= 0 ? 'LUNAS' : 'BELUM LUNAS') as 'LUNAS' | 'BELUM LUNAS'
-      };
-    });
-  }, [customers, meterMap]);
-
-  const totalPelanggan = customersWithSyncedDebt.length;
-  const lunasCount = customersWithSyncedDebt.filter(c => c.status === 'LUNAS').length;
-  const belumLunasCount = customersWithSyncedDebt.filter(c => c.status === 'BELUM LUNAS').length;
-
-  const recordedMetersCount = meterRecords.filter(m => m.isRecorded).length;
-  const unrecordedMetersCount = Math.max(0, totalPelanggan - recordedMetersCount);
-
-  const totalPemakaian = meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + (m.biayaAir || 0), 0);
-  const totalTagihanBerjalan = meterRecords.reduce((acc, m) => acc + (m.totalTagihan || 0), 0);
-  const totalKasMasuk = activePeriodTransactions.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
-  const totalTunggakan = customersWithSyncedDebt.reduce((acc, c) => acc + c.tunggakan, 0);
-
-  const lunasPercentage = totalPelanggan > 0 ? Math.round((lunasCount / totalPelanggan) * 100) : 0;
+  const {
+    activePeriodTransactions,
+    meterMap,
+    customersWithSyncedDebt,
+    totalPelanggan,
+    lunasCount,
+    belumLunasCount,
+    recordedMetersCount,
+    unrecordedMetersCount,
+    totalPemakaian,
+    totalBiayaAir,
+    totalTagihanBerjalan,
+    totalKasMasuk,
+    totalTunggakan,
+    lunasPercentage
+  } = useMemo(
+    () => computeDashboardKpis(customers, meterRecords, transactions, displayPeriode),
+    [customers, meterRecords, transactions, displayPeriode]
+  );
 
   const overdueCustomers = useMemo(
     () =>
@@ -221,6 +262,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   };
 
   const [isCopiedGroup, setIsCopiedGroup] = useState(false);
+  const copiedGroupTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedGroupTimerRef.current !== null) {
+        window.clearTimeout(copiedGroupTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleCopyGroupWhatsApp = async () => {
     const text = generateGroupSummaryWhatsApp(
@@ -230,7 +280,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const copied = await copyTextToClipboard(text);
     if (copied) {
       setIsCopiedGroup(true);
-      setTimeout(() => setIsCopiedGroup(false), 2500);
+      if (copiedGroupTimerRef.current !== null) {
+        window.clearTimeout(copiedGroupTimerRef.current);
+      }
+      copiedGroupTimerRef.current = window.setTimeout(() => {
+        setIsCopiedGroup(false);
+        copiedGroupTimerRef.current = null;
+      }, 2500);
       if (onShowToast) {
         onShowToast('Rekapitulasi tagihan grup telah disalin ke clipboard!', 'success');
       }
@@ -901,6 +957,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                     onClick={handleShareGroupWhatsApp}
                     className="p-2 bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 rounded-xl transition-colors cursor-pointer"
                     title="Kirim Ringkasan ke Grup WhatsApp"
+                    aria-label="Kirim Ringkasan ke Grup WhatsApp"
                   >
                     <Send className="w-3.5 h-3.5" />
                   </button>
@@ -995,7 +1052,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           {c.nama}
                         </p>
                         <p className="text-[11px] text-slate-400 font-mono tabular-nums">
-                          Meter: {formatNumber(c.meterAwal)}
+                          Meter: {formatNumber(mRec ? mRec.meterLalu : c.meterAwal)}
                           {mRec ? ` → ${formatNumber(mRec.meterKini)}` : ''} m³
                         </p>
                       </div>
@@ -1016,6 +1073,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         onClick={() => handleSendReminderWA(c)}
                         className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-emerald-400 transition-colors cursor-pointer"
                         title="Kirim Tagihan WhatsApp"
+                        aria-label={`Kirim Tagihan WhatsApp untuk ${c.nama}`}
                       >
                         <Send className="w-3.5 h-3.5" />
                       </button>

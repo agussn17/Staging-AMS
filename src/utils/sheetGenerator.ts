@@ -3,9 +3,16 @@ import { Customer, MeterRecord, PaymentTransaction, SystemSettings } from '../ty
 import { formatPeriode, formatTanggal, isRevisionLogMethod, sanitizeFileNameSegment, sanitizeSpreadsheetFormulaValue } from './formatters';
 import { filterTransactionsByPeriod } from './periodReports';
 
+const toFiniteNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const toNonNegFinite = (value: unknown): number => Math.max(0, toFiniteNumber(value));
+
 function sanitizeExcelCell(value: unknown): string | number | boolean | null {
   if (value === null || value === undefined) return '';
-  if (typeof value === 'number' || typeof value === 'boolean') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? value : 0;
+  if (typeof value === 'boolean') return value;
   const str = String(value);
   return sanitizeSpreadsheetFormulaValue(str);
 }
@@ -74,7 +81,7 @@ export async function downloadGoogleSheetsTemplate(
 
   const activePeriodKas = filterTransactionsByPeriod(transactions, displayPeriode)
     .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode))
-    .reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+    .reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
 
   // 1. DASHBOARD
   const dashboardData: unknown[][] = [
@@ -86,10 +93,10 @@ export async function downloadGoogleSheetsTemplate(
     ['Nama Usaha (SETTING!B2)', settings.namaUsaha],
     ['Periode Aktif', displayPeriode],
     ['Total Pelanggan Terdaftar', customers.length],
-    ['Total Pemakaian Air Bulan Ini (m³)', meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0)],
-    ['Total Tagihan Berjalan (Rp)', meterRecords.reduce((acc, m) => acc + (m.totalTagihan || 0), 0)],
+    ['Total Pemakaian Air Bulan Ini (m³)', meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0)],
+    ['Total Tagihan Berjalan (Rp)', meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0)],
     [`Total Kas Masuk (${displayPeriode}) (Rp)`, activePeriodKas],
-    ['Total Sisa Tunggakan (Rp)', customers.reduce((acc, c) => acc + (c.tunggakan || 0), 0)]
+    ['Total Sisa Tunggakan (Rp)', customers.reduce((acc, c) => acc + toNonNegFinite(c.tunggakan), 0)]
   ];
   appendWorksheet(wb, 'DASHBOARD', dashboardData);
 
@@ -268,22 +275,36 @@ function buildPeriodReportWorksheetRows(
   const periodTransactions = filterTransactionsByPeriod(transactions, displayPeriode)
     .filter(t => !isRevisionLogMethod(t.metode));
   const activeTransactions = periodTransactions.filter(t => !t.isCancelled);
-  const totalPemakaian = meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + (m.biayaAir || 0), 0);
-  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + (m.tunggakanLalu || 0), 0);
-  const totalTagihan = meterRecords.reduce((acc, m) => acc + Math.max(0, m.totalTagihan || 0), 0);
-  const totalTerbayar = meterRecords.reduce((acc, m) => acc + Math.max(0, m.terbayar || 0), 0);
+  const totalPemakaian = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0);
+  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.biayaAir), 0);
+  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.tunggakanLalu), 0);
+  const totalTagihan = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+  const totalTerbayar = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.terbayar), 0);
+  const normalizeId = (raw: unknown) => String(raw ?? '').trim().toUpperCase();
+  const customerMap = new Map<string, Customer>();
+  customers.forEach(c => {
+    const key = normalizeId(c.id);
+    if (key && !customerMap.has(key)) customerMap.set(key, c);
+  });
+  const resolveSisa = (m: MeterRecord, cust: Customer | undefined) => {
+    if (cust && cust.tunggakan !== undefined && cust.tunggakan !== null && Number.isFinite(Number(cust.tunggakan))) {
+      return Math.max(0, Number(cust.tunggakan));
+    }
+    if (m.sisaTagihan !== undefined && m.sisaTagihan !== null && Number.isFinite(Number(m.sisaTagihan))) {
+      return Math.max(0, Number(m.sisaTagihan));
+    }
+    return toNonNegFinite(m.totalTagihan);
+  };
   const totalSisaPiutang = meterRecords.reduce((acc, m) => {
-    const cust = customers.find(c => c.id === m.id);
-    const sisa = cust ? Math.max(0, cust.tunggakan || 0) : Math.max(0, m.sisaTagihan ?? m.totalTagihan ?? 0);
-    return acc + sisa;
+    const cust = customerMap.get(normalizeId(m.id));
+    return acc + resolveSisa(m, cust);
   }, 0);
-  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
 
   const isReconstructed = Boolean(subtitle && /rekonstruksi/i.test(subtitle));
   const rekapRows: unknown[][] = [
     [`LAPORAN DISTRIBUSI AIR - ${settings.namaUsaha.toUpperCase()}`],
-    [`Periode: ${displayPeriode} | Tarif Default: Rp ${settings.tarifDefault.toLocaleString('id-ID')} / m³${subtitle ? ` | ${subtitle}` : ''}`],
+    [`Periode: ${displayPeriode} | Tarif Default: Rp ${toNonNegFinite(settings.tarifDefault).toLocaleString('id-ID')} / m³${subtitle ? ` | ${subtitle}` : ''}`],
     [`Kas Diterima Periode Ini: Rp ${totalKasMasuk.toLocaleString('id-ID')} (${activeTransactions.length} Transaksi) | Sisa Piutang: Rp ${totalSisaPiutang.toLocaleString('id-ID')}`],
     ...(isReconstructed
       ? [['Catatan: Kolom Pemakaian (m³) dan Biaya Air tidak tersedia (ditandai "—") karena laporan direkonstruksi dari riwayat pembayaran tanpa snapshot arsip tutup periode.']]
@@ -293,8 +314,8 @@ function buildPeriodReportWorksheetRows(
   ];
 
   meterRecords.forEach((m, index) => {
-    const cust = customers.find(c => c.id === m.id);
-    const sisa = cust ? Math.max(0, Number(cust.tunggakan) || 0) : Math.max(0, Number(m.sisaTagihan ?? m.totalTagihan ?? 0) || 0);
+    const cust = customerMap.get(normalizeId(m.id));
+    const sisa = resolveSisa(m, cust);
     const status = sisa <= 0 ? 'LUNAS' : 'BELUM LUNAS';
     rekapRows.push([
       index + 1,
@@ -448,14 +469,26 @@ export function buildAllPeriodsSummaryRows(
     const isReconstructed = /rekonstruksi/i.test(p.sourceLabel || '');
     const activeTxs = filterTransactionsByPeriod(p.transactions, cleanPeriode)
       .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode));
-    const totalPakai = p.meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-    const totalTagihan = p.meterRecords.reduce((acc, m) => acc + Math.max(0, m.totalTagihan || 0), 0);
-    const totalKas = activeTxs.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+    const totalPakai = p.meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0);
+    const totalTagihan = p.meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+    const totalKas = activeTxs.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
+    const normalizeId = (raw: unknown) => String(raw ?? '').trim().toUpperCase();
+    const customerMap = new Map<string, Customer>();
+    p.customers.forEach(c => {
+      const key = normalizeId(c.id);
+      if (key && !customerMap.has(key)) customerMap.set(key, c);
+    });
     const totalSisa = p.meterRecords.reduce((acc, m) => {
-      const cust = p.customers.find(c => c.id === m.id);
-      return acc + (cust ? Math.max(0, cust.tunggakan || 0) : Math.max(0, m.sisaTagihan ?? m.totalTagihan ?? 0));
+      const cust = customerMap.get(normalizeId(m.id));
+      if (cust && cust.tunggakan !== undefined && cust.tunggakan !== null && Number.isFinite(Number(cust.tunggakan))) {
+        return acc + Math.max(0, Number(cust.tunggakan));
+      }
+      if (m.sisaTagihan !== undefined && m.sisaTagihan !== null && Number.isFinite(Number(m.sisaTagihan))) {
+        return acc + Math.max(0, Number(m.sisaTagihan));
+      }
+      return acc + toNonNegFinite(m.totalTagihan);
     }, 0);
-    const lunasCount = p.customers.filter(c => Math.max(0, Number(c.tunggakan) || 0) <= 0).length;
+    const lunasCount = p.customers.filter(c => toNonNegFinite(c.tunggakan) <= 0).length;
     const belumLunasCount = p.customers.length - lunasCount;
 
     summaryRows.push([

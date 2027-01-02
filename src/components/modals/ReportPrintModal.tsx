@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { useEffect, useMemo } from 'react';
 import { createPortal } from 'react-dom';
 import { X, Download, Printer } from 'lucide-react';
 import { Customer, MeterRecord, PaymentTransaction, SystemSettings } from '../../types';
@@ -10,14 +10,24 @@ export function isReconstructedSubtitle(subtitle?: string): boolean {
   return Boolean(subtitle && /rekonstruksi/i.test(subtitle));
 }
 
+function toFiniteNumber(raw: unknown): number {
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : 0;
+}
+
+function toNonNegFinite(raw: unknown): number {
+  const num = toFiniteNumber(raw);
+  return num > 0 ? num : 0;
+}
+
 export function resolvePrintRemainingBalance(m: MeterRecord, cust: Customer | undefined): number {
   if (cust && cust.tunggakan !== undefined && cust.tunggakan !== null && Number.isFinite(Number(cust.tunggakan))) {
-    return Math.max(0, Number(cust.tunggakan) || 0);
+    return toNonNegFinite(cust.tunggakan);
   }
   if (m.sisaTagihan !== undefined && m.sisaTagihan !== null && Number.isFinite(Number(m.sisaTagihan))) {
-    return Math.max(0, Number(m.sisaTagihan) || 0);
+    return toNonNegFinite(m.sisaTagihan);
   }
-  return Math.max(0, Number(m.totalTagihan) || 0);
+  return toNonNegFinite(m.totalTagihan);
 }
 
 interface ReportPrintModalProps {
@@ -37,7 +47,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   subtitle,
   onClose
 }) => {
-  useModalDialog(true, onClose);
+  const dialogRef = useModalDialog(true, onClose);
   useEffect(() => {
     if (typeof document === 'undefined' || !document.body) return;
     document.body.classList.add('printing-report');
@@ -48,27 +58,41 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
   const periodTransactions = filterTransactionsByPeriod(transactions, displayPeriode);
   const activeTransactions = periodTransactions.filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode));
-  const totalPemakaian = meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + (m.biayaAir || 0), 0);
-  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + (m.tunggakanLalu || 0), 0);
-  const totalTagihan = meterRecords.reduce((acc, m) => acc + Math.max(0, m.totalTagihan || 0), 0);
-  const totalTerbayar = meterRecords.reduce((acc, m) => acc + Math.max(0, m.terbayar || 0), 0);
-  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+  const normalizeId = (raw: unknown) => String(raw ?? '').trim().toUpperCase();
+  const customerMap = useMemo(() => {
+    const map = new Map<string, Customer>();
+    customers.forEach(c => {
+      const key = normalizeId(c.id);
+      if (key && !map.has(key)) map.set(key, c);
+    });
+    return map;
+  }, [customers]);
+  const totalPemakaian = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0);
+  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.biayaAir), 0);
+  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.tunggakanLalu), 0);
+  const totalTagihan = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+  const totalTerbayar = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.terbayar), 0);
+  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
   const isReconstructed = isReconstructedSubtitle(subtitle);
   const totalSisaPiutang = meterRecords.reduce((acc, m) => {
-    const cust = customers.find(c => c.id === m.id);
+    const cust = customerMap.get(normalizeId(m.id));
     return acc + resolvePrintRemainingBalance(m, cust);
   }, 0);
 
   const [pdfError, setPdfError] = React.useState('');
+  const [isExportingPdf, setIsExportingPdf] = React.useState(false);
 
   const handleDownloadPDF = async () => {
+    if (isExportingPdf) return;
     setPdfError('');
+    setIsExportingPdf(true);
     try {
       const { exportLaporanToPDF } = await import('../../utils/pdfGenerator');
       exportLaporanToPDF(settings, customers, meterRecords, periodTransactions, subtitle ? { subtitle } : undefined);
     } catch {
       setPdfError('Modul ekspor PDF gagal dimuat. Pastikan koneksi tersedia lalu coba lagi.');
+    } finally {
+      setIsExportingPdf(false);
     }
   };
 
@@ -78,8 +102,10 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
 
   const modalContent = (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
+      aria-label="Preview Cetak Laporan"
       className="print-report-backdrop fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-2 sm:p-4 overflow-y-auto"
     >
       <div className="print-report-shell bg-slate-900 border border-slate-700 rounded-2xl w-full max-w-5xl shadow-2xl flex flex-col max-h-[92vh] overflow-hidden my-auto">
@@ -96,14 +122,17 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
 
           <div className="flex items-center gap-2">
             <button
+              type="button"
               onClick={handleDownloadPDF}
-              className="bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-cyan-600/30 transition-all active:scale-95 cursor-pointer"
+              disabled={isExportingPdf}
+              className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-60 disabled:cursor-not-allowed text-white font-semibold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-cyan-600/30 transition-all active:scale-95 cursor-pointer"
             >
               <Download className="w-3.5 h-3.5" />
-              <span>Download File PDF (.pdf)</span>
+              <span>{isExportingPdf ? 'Menyiapkan PDF...' : 'Download File PDF (.pdf)'}</span>
             </button>
 
             <button
+              type="button"
               onClick={handleBrowserPrint}
               className="bg-slate-700 hover:bg-slate-600 text-white font-semibold text-xs px-3 py-2 rounded-xl flex items-center gap-1.5 transition-all cursor-pointer"
             >
@@ -112,6 +141,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={onClose}
               aria-label="Tutup preview cetak"
               className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-400 hover:text-white transition-colors ml-1"
@@ -210,7 +240,7 @@ export const ReportPrintModal: React.FC<ReportPrintModalProps> = ({
                 </thead>
                 <tbody className="divide-y divide-slate-200 font-medium">
                   {meterRecords.map((m, idx) => {
-                    const cust = customers.find(c => c.id === m.id);
+                    const cust = customerMap.get(normalizeId(m.id));
                     const sisa = resolvePrintRemainingBalance(m, cust);
                     const isLunas = sisa <= 0;
 

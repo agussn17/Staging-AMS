@@ -21,11 +21,15 @@ export const ToastNotification: React.FC<ToastNotificationProps> = ({ toasts, on
   const visibleToasts = toasts.slice(-4);
 
   return (
-    <div className="fixed bottom-20 md:bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0">
+    <div
+      aria-live="polite"
+      className="fixed bottom-20 md:bottom-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"
+    >
       {visibleToasts.map(toast => {
         return (
           <div
             key={toast.id}
+            role={toast.type === 'error' ? 'alert' : 'status'}
             className={`pointer-events-auto rounded-xl p-3.5 shadow-2xl border flex items-start gap-3 backdrop-blur-md transition-all animate-in slide-in-from-bottom-2 ${
               toast.type === 'success'
                 ? 'bg-slate-900/95 border-emerald-500/50 text-slate-100 shadow-emerald-950/40'
@@ -47,6 +51,8 @@ export const ToastNotification: React.FC<ToastNotificationProps> = ({ toasts, on
               <p className="text-slate-300 leading-relaxed">{toast.message}</p>
             </div>
             <button
+              type="button"
+              aria-label="Tutup notifikasi"
               onClick={() => onDismiss(toast.id)}
               className="text-slate-400 hover:text-white p-0.5 rounded transition-colors"
             >

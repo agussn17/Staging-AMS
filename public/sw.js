@@ -94,7 +94,9 @@ self.addEventListener('fetch', (event) => {
       const response = await fetch(request);
       if (response.ok || response.type === 'opaque') {
         event.waitUntil(
-          cache.put(request, response.clone()).then(() => trimFontCache(cache, MAX_FONT_CACHE_ENTRIES))
+          cache.put(request, response.clone())
+            .then(() => trimFontCache(cache, MAX_FONT_CACHE_ENTRIES))
+            .catch(() => {})
         );
       }
       return response;
@@ -114,12 +116,12 @@ self.addEventListener('fetch', (event) => {
       try {
         const response = await fetch(request, controller ? { signal: controller.signal } : undefined);
         const contentType = response.headers.get('content-type') || '';
-        if (response.ok && contentType.indexOf('text/html') !== -1) {
+        if (response.ok && contentType.toLowerCase().indexOf('text/html') !== -1) {
           event.waitUntil(
             Promise.all([
               cache.put(request, response.clone()),
               cache.put('/', response.clone())
-            ])
+            ]).catch(() => {})
           );
         }
         return response;
@@ -150,7 +152,7 @@ self.addEventListener('fetch', (event) => {
 
     const response = await fetch(request);
     if (response.ok) {
-      event.waitUntil(cache.put(request, response.clone()));
+      event.waitUntil(cache.put(request, response.clone()).catch(() => {}));
     }
     return response;
   })());

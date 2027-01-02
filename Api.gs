@@ -860,7 +860,12 @@ function bekukanTarifBarisTercatat_(ss, fallbackTarif) {
   var fRange = sheetInput.getRange(2, 6, count, 1);
   var fVals = fRange.getValues();
   var fFormulas = fRange.getFormulas();
-  var fallback = (isFinite(Number(fallbackTarif)) && Number(fallbackTarif) > 0) ? Number(fallbackTarif) : 19000;
+  var parsedFallback = Number(fallbackTarif);
+  var fallback = (fallbackTarif !== "" && fallbackTarif !== null && fallbackTarif !== undefined &&
+    typeof fallbackTarif !== "boolean" && String(fallbackTarif).trim() !== "" &&
+    isFinite(parsedFallback) && parsedFallback >= 0)
+    ? parsedFallback
+    : 19000;
   var frozenCount = 0;
   var nextCells = [];
   for (var i = 0; i < count; i++) {
@@ -3862,7 +3867,7 @@ function updateCustomerApi(data) {
               typeof rawTarifCell !== "boolean" && isFinite(Number(rawTarifCell)) && Number(rawTarifCell) >= 0;
             var mTarifVal = hasValidFrozenTarif
               ? Number(rawTarifCell)
-              : (Number(ambilSettings().settings.tarifDefault) || 0);
+              : parseSettingNonNegNum_(ambilSettings().settings.tarifDefault, 0);
             var mBiayaVal = Math.round(mPakaiVal * mTarifVal);
             pastikanKalkulasiBarisMeter_(sheetInputUpd, inputTargetRow, mPakaiVal, mBiayaVal, Math.round(mBiayaVal + updatedTunggakanLalu));
           }
@@ -3981,7 +3986,7 @@ function sinkronkanSemuaDataDariApp(payload) {
     };
   }
   var settings = req.settings || {};
-  var defaultTarif = Number(settings.tarifDefault) || 19000;
+  var defaultTarif = parseSettingNonNegNum_(settings.tarifDefault, 19000);
   var cleanPeriode = formatPeriodeSheet(settings.periodeAktif);
 
   if (mode === "replace-master" && customers.length === 0) {
@@ -5167,6 +5172,24 @@ function getTxMonthKeySheet(txTanggal, noTransaksi) {
   return "";
 }
 
+function parseSettingNonNegNum_(raw, fallback) {
+  if (raw === "" || raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "object") {
+    return fallback;
+  }
+  if (String(raw).trim() === "") return fallback;
+  var num = Number(raw);
+  return (isFinite(num) && num >= 0) ? num : fallback;
+}
+
+function parseSettingPosNum_(raw, fallback) {
+  if (raw === "" || raw === null || raw === undefined || typeof raw === "boolean" || typeof raw === "object") {
+    return fallback;
+  }
+  if (String(raw).trim() === "") return fallback;
+  var num = Number(raw);
+  return (isFinite(num) && num > 0) ? num : fallback;
+}
+
 function ambilSettings() {
   var ss = SpreadsheetApp.getActiveSpreadsheet();
   var sheetSetting = ss.getSheetByName("SETTING");
@@ -5186,18 +5209,15 @@ function ambilSettings() {
       sheetSetting.insertRowsAfter(sheetSetting.getMaxRows(), 9 - sheetSetting.getMaxRows());
     }
     var sVals = sheetSetting.getRange("B1:B9").getValues();
-    settings.tarifDefault = Number(sVals[0][0]) || 19000;
+    settings.tarifDefault = parseSettingNonNegNum_(sVals[0][0], 19000);
     settings.namaUsaha = String(sVals[1][0] || settings.namaUsaha);
     settings.periodeAktif = formatPeriodeSheet(sVals[2][0]);
     settings.alamatUsaha = String(sVals[3][0] || settings.alamatUsaha);
     settings.kontakHp = String(sVals[4][0] || settings.kontakHp);
     settings.catatanStruk = String(sVals[5][0] || settings.catatanStruk);
     settings.namaBankRek = String(sVals[6][0] || settings.namaBankRek);
-    var batasVal = Number(sVals[7][0]);
-    settings.batasLonjakan = (isFinite(batasVal) && batasVal > 0) ? batasVal : 40;
-    var rawSelisih = sVals[8][0];
-    var selisihVal = (rawSelisih === "" || rawSelisih === null || rawSelisih === undefined) ? NaN : Number(rawSelisih);
-    settings.batasSelisihRekonsiliasi = (isFinite(selisihVal) && selisihVal >= 0) ? selisihVal : 50000;
+    settings.batasLonjakan = parseSettingPosNum_(sVals[7][0], 40);
+    settings.batasSelisihRekonsiliasi = parseSettingNonNegNum_(sVals[8][0], 50000);
   }
   return { status: "success", settings: settings };
 }
@@ -5223,26 +5243,24 @@ function updateSettingsApi(settings, alasanParam) {
     sheetSetting.insertRowsAfter(sheetSetting.getMaxRows(), 9 - sheetSetting.getMaxRows());
   }
   var beforeVals = sheetSetting.getRange("B1:B9").getValues();
-  var beforeBatas = Number(beforeVals[7][0]);
-  var rawBeforeSelisih = beforeVals[8][0];
-  var beforeSelisih = (rawBeforeSelisih === "" || rawBeforeSelisih === null || rawBeforeSelisih === undefined) ? NaN : Number(rawBeforeSelisih);
+  var beforeTarifForFreeze = parseSettingNonNegNum_(beforeVals[0][0], 19000);
   var before = {
-    tarifDefault: Number(beforeVals[0][0]) || 0,
+    tarifDefault: parseSettingNonNegNum_(beforeVals[0][0], 0),
     namaUsaha: String(beforeVals[1][0] || ""),
     alamatUsaha: String(beforeVals[3][0] || ""),
     kontakHp: String(beforeVals[4][0] || ""),
     catatanStruk: String(beforeVals[5][0] || ""),
     namaBankRek: String(beforeVals[6][0] || ""),
-    batasLonjakan: (isFinite(beforeBatas) && beforeBatas > 0) ? beforeBatas : 40,
-    batasSelisihRekonsiliasi: (isFinite(beforeSelisih) && beforeSelisih >= 0) ? beforeSelisih : 50000
+    batasLonjakan: parseSettingPosNum_(beforeVals[7][0], 40),
+    batasSelisihRekonsiliasi: parseSettingNonNegNum_(beforeVals[8][0], 50000)
   };
   var frozenRows = 0;
   var nextVals = beforeVals.map(function(row) { return [row[0]]; });
-  if (cfg.tarifDefault !== undefined && Number(cfg.tarifDefault) > 0) {
+  if (cfg.tarifDefault !== undefined && cfg.tarifDefault !== null && typeof cfg.tarifDefault !== "boolean" && String(cfg.tarifDefault).trim() !== "" && isFinite(Number(cfg.tarifDefault)) && Number(cfg.tarifDefault) > 0) {
     var nextTarif = Number(cfg.tarifDefault);
     if (nextTarif !== before.tarifDefault) {
       // Bekukan tarif seluruh baris INPUT METER yang sudah dicatat SEBELUM mengubah SETTING!B1
-      frozenRows = bekukanTarifBarisTercatat_(ss, before.tarifDefault || 19000);
+      frozenRows = bekukanTarifBarisTercatat_(ss, beforeTarifForFreeze);
     }
     nextVals[0][0] = nextTarif;
   }
@@ -5267,18 +5285,15 @@ function updateSettingsApi(settings, alasanParam) {
   sheetSetting.getRange("B1:B9").setValues(nextVals);
   SpreadsheetApp.flush();
   var afterVals = sheetSetting.getRange("B1:B9").getValues();
-  var afterBatas = Number(afterVals[7][0]);
-  var rawAfterSelisih = afterVals[8][0];
-  var afterSelisih = (rawAfterSelisih === "" || rawAfterSelisih === null || rawAfterSelisih === undefined) ? NaN : Number(rawAfterSelisih);
   var after = {
-    tarifDefault: Number(afterVals[0][0]) || 0,
+    tarifDefault: parseSettingNonNegNum_(afterVals[0][0], 0),
     namaUsaha: String(afterVals[1][0] || ""),
     alamatUsaha: String(afterVals[3][0] || ""),
     kontakHp: String(afterVals[4][0] || ""),
     catatanStruk: String(afterVals[5][0] || ""),
     namaBankRek: String(afterVals[6][0] || ""),
-    batasLonjakan: (isFinite(afterBatas) && afterBatas > 0) ? afterBatas : 40,
-    batasSelisihRekonsiliasi: (isFinite(afterSelisih) && afterSelisih >= 0) ? afterSelisih : 50000
+    batasLonjakan: parseSettingPosNum_(afterVals[7][0], 40),
+    batasSelisihRekonsiliasi: parseSettingNonNegNum_(afterVals[8][0], 50000)
   };
   return {
     success: true,
@@ -6270,8 +6285,10 @@ function naikkanDataVersion_() {
 function shiftMonthKeySheet_(monthKey, deltaMonths) {
   var m = String(monthKey || "").match(/^(\d{4})-(\d{2})$/);
   if (!m) return "";
+  var delta = Number(deltaMonths || 0);
+  if (!isFinite(delta)) return "";
   var year = parseInt(m[1], 10);
-  var month = parseInt(m[2], 10) - 1 + Number(deltaMonths || 0);
+  var month = parseInt(m[2], 10) - 1 + (delta < 0 ? Math.ceil(delta) : Math.floor(delta));
   var d = new Date(Date.UTC(year, month, 1));
   var yOut = d.getUTCFullYear();
   var mOut = ("0" + (d.getUTCMonth() + 1)).slice(-2);
@@ -6451,7 +6468,8 @@ function ambilArchivedReports_(ss, settings, allTransactions) {
   var reports = [];
   if (!ss) return reports;
   var sheets = ss.getSheets();
-  var fallbackTarif = Number(settings && settings.tarifDefault) || 0;
+  var parsedFallbackTarif = Number(settings && settings.tarifDefault);
+  var fallbackTarif = (isFinite(parsedFallbackTarif) && parsedFallbackTarif >= 0) ? parsedFallbackTarif : 0;
   var prefix = "ARSIP METER ";
   var archiveTs = Utilities.formatDate(new Date(), "Asia/Jakarta", "yyyy-MM-dd HH:mm:ss");
 

@@ -78,7 +78,15 @@ export const ConfirmModal: React.FC<ConfirmModalProps> = ({
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
-      previouslyFocused?.focus();
+      if (previouslyFocused && typeof previouslyFocused.focus === 'function') {
+        try {
+          if (previouslyFocused.isConnected) {
+            previouslyFocused.focus();
+          }
+        } catch {
+          // Abaikan jika elemen sudah dilepas atau tidak dapat difokus
+        }
+      }
     };
   }, [isOpen]);
 

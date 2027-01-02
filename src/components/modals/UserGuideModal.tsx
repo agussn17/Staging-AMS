@@ -21,14 +21,16 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
 }) => {
   const [activeSection, setActiveSection] = useState<'meter' | 'pembayaran' | 'log' | 'tips'>('meter');
 
-  useModalDialog(isOpen, onClose);
+  const dialogRef = useModalDialog(isOpen, onClose);
 
   if (!isOpen) return null;
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
+      aria-label="Panduan Lengkap Langkah Demi Langkah"
       className="fixed inset-0 z-50 bg-black/85 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
     >
       <div className="bg-slate-800 border border-slate-700 rounded-2xl w-full max-w-3xl overflow-hidden shadow-2xl my-auto animate-in fade-in zoom-in-95 duration-150">
@@ -48,7 +50,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
+            aria-label="Tutup panduan"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-slate-700 transition-colors"
           >
             <X className="w-5 h-5" />
@@ -56,8 +60,11 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
         </div>
 
         {/* Tab Navigation */}
-        <div className="flex border-b border-slate-700 bg-slate-900/50 p-2 gap-1.5 overflow-x-auto">
+        <div role="tablist" aria-label="Bagian panduan" className="flex border-b border-slate-700 bg-slate-900/50 p-2 gap-1.5 overflow-x-auto">
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === 'meter'}
             onClick={() => setActiveSection('meter')}
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               activeSection === 'meter'
@@ -70,6 +77,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
           </button>
 
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === 'pembayaran'}
             onClick={() => setActiveSection('pembayaran')}
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               activeSection === 'pembayaran'
@@ -82,6 +92,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
           </button>
 
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === 'log'}
             onClick={() => setActiveSection('log')}
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               activeSection === 'log'
@@ -94,6 +107,9 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
           </button>
 
           <button
+            type="button"
+            role="tab"
+            aria-selected={activeSection === 'tips'}
             onClick={() => setActiveSection('tips')}
             className={`px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition-colors whitespace-nowrap ${
               activeSection === 'tips'
@@ -266,6 +282,7 @@ export const UserGuideModal: React.FC<UserGuideModalProps> = ({
             AIR Management System • Distribusi Air Desa
           </span>
           <button
+            type="button"
             onClick={onClose}
             className="px-4 py-2 rounded-xl text-xs font-semibold bg-cyan-600 hover:bg-cyan-500 text-white"
           >

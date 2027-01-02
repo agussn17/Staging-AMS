@@ -28,7 +28,7 @@ export const PeriodeRolloverModal: React.FC<PeriodeRolloverModalProps> = ({
 }) => {
   const [confirmedCheck, setConfirmedCheck] = useState(false);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  useModalDialog(true, onClose, isSubmitting);
+  const dialogRef = useModalDialog(true, onClose, isSubmitting);
   const currentPeriod = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
   const [newPeriod] = useState(() => {
     const parts = currentPeriod.split(' ');
@@ -39,9 +39,12 @@ export const PeriodeRolloverModal: React.FC<PeriodeRolloverModalProps> = ({
       ];
       const mIdx = monthNames.findIndex(m => m.toLowerCase() === parts[0].toLowerCase());
       if (mIdx !== -1) {
-        const nextIdx = (mIdx + 1) % 12;
-        const nextYear = nextIdx === 0 ? parseInt(parts[1], 10) + 1 : parts[1];
-        return `${monthNames[nextIdx]} ${nextYear}`;
+        const parsedYear = parseInt(parts[1], 10);
+        if (Number.isFinite(parsedYear) && parsedYear > 0) {
+          const nextIdx = (mIdx + 1) % 12;
+          const nextYear = nextIdx === 0 ? parsedYear + 1 : parsedYear;
+          return `${monthNames[nextIdx]} ${nextYear}`;
+        }
       }
     }
     return 'Bulan Baru';
@@ -69,6 +72,7 @@ export const PeriodeRolloverModal: React.FC<PeriodeRolloverModalProps> = ({
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4"

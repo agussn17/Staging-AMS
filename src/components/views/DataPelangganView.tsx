@@ -24,6 +24,11 @@ import { useModalDialog } from '../../hooks/useModalDialog';
 
 export const MAX_CUSTOMER_METER_AWAL = 9_999_999;
 
+const toNonNegFinite = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.max(0, n) : 0;
+};
+
 export function validateCustomerFormInput(
   rawMeterAwal: string,
   rawTunggakan: string
@@ -216,7 +221,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
     }
 
     // Check duplicate ID if adding
-    if (!editingCustomer && customers.some(c => c.id.toUpperCase() === formId.trim().toUpperCase())) {
+    if (!editingCustomer && customers.some(c => String(c.id || '').trim().toUpperCase() === formId.trim().toUpperCase())) {
       setErrorMsg(`ID ${formId} sudah digunakan oleh pelanggan lain!`);
       return;
     }
@@ -245,18 +250,18 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
   };
 
   const handleDelete = (id: string, nama: string) => {
-    const customer = customers.find(c => c.id === id);
     const activePeriod = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
     const targetUpper = id.trim().toUpperCase();
+    const customer = customers.find(c => String(c.id || '').trim().toUpperCase() === targetUpper);
     const reasons: string[] = [];
     if (customer && (Number(customer.tunggakan) || 0) > 0) {
       reasons.push(`Tunggakan aktif (${formatRupiah(customer.tunggakan)})`);
     }
-    if (meterRecords.some(m => m.id.trim().toUpperCase() === targetUpper && m.isRecorded)) {
+    if (meterRecords.some(m => String(m.id || '').trim().toUpperCase() === targetUpper && m.isRecorded)) {
       reasons.push('Catatan meter bulan berjalan sudah terisi');
     }
     const activeMonthTx = filterTransactionsByPeriod(transactions, activePeriod);
-    if (activeMonthTx.some(t => t.idPelanggan.trim().toUpperCase() === targetUpper && !t.isCancelled && !isRevisionLogMethod(t.metode))) {
+    if (activeMonthTx.some(t => String(t.idPelanggan || '').trim().toUpperCase() === targetUpper && !t.isCancelled && !isRevisionLogMethod(t.metode))) {
       reasons.push(`Transaksi pembayaran aktif pada periode ${activePeriod}`);
     }
 
@@ -297,7 +302,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
   const meterMap = new Map(meterRecords.map(m => [String(m.id || '').trim().toUpperCase(), m]));
   const customersWithSyncedDebt = customers.map(c => {
     const m = meterMap.get(String(c.id || '').trim().toUpperCase());
-    const effectiveTunggakan = m ? Math.max(0, Number(m.sisaTagihan) || 0) : Math.max(0, Number(c.tunggakan) || 0);
+    const effectiveTunggakan = m ? toNonNegFinite(m.sisaTagihan) : toNonNegFinite(c.tunggakan);
     return {
       ...c,
       tunggakan: effectiveTunggakan,
@@ -329,8 +334,8 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
       biayaAir: meter ? meter.biayaAir : 0,
       tunggakanLalu: meter ? meter.tunggakanLalu : c.tunggakan,
       totalTagihan: meter ? meter.totalTagihan : c.tunggakan,
-      sudahDibayar: meter ? Math.max(0, Number(meter.terbayar) || 0) : 0,
-      sisaTunggakan: meter ? Math.max(0, Number(meter.sisaTagihan) || 0) : Math.max(0, Number(c.tunggakan) || 0),
+      sudahDibayar: meter ? toNonNegFinite(meter.terbayar) : 0,
+      sisaTunggakan: meter ? toNonNegFinite(meter.sisaTagihan) : toNonNegFinite(c.tunggakan),
       namaBankRek: settings.namaBankRek,
       catatan: settings.catatanStruk,
       usageOnly: isPencatat
@@ -362,6 +367,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
         {isAdmin ? (
           <div className="flex items-center gap-2 shrink-0">
             <button
+              type="button"
               onClick={() => {
                 setBulkInputText('');
                 setBulkParsedPreview([]);
@@ -377,6 +383,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
             </button>
 
             <button
+              type="button"
               onClick={handleOpenAdd}
               className="bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs px-4 py-2.5 rounded-xl shadow-lg shadow-cyan-600/20 flex items-center justify-center gap-2 transition-all active:scale-95 whitespace-nowrap cursor-pointer"
             >
@@ -407,6 +414,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
         {/* Status Filter Buttons */}
         <div className="flex items-center gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 self-start sm:self-auto">
           <button
+            type="button"
             onClick={() => setStatusFilter('ALL')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all ${
               statusFilter === 'ALL'
@@ -417,6 +425,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
             Semua ({customers.length})
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('LUNAS')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 ${
               statusFilter === 'LUNAS'
@@ -428,6 +437,7 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
             <span>Lunas</span>
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('BELUM LUNAS')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all flex items-center gap-1 ${
               statusFilter === 'BELUM LUNAS'
@@ -510,8 +520,10 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
                       <div className="flex items-center justify-center gap-2 sm:gap-1.5">
                         {/* Input Meter Button */}
                         <button
+                          type="button"
                           onClick={() => onOpenMeterModal(c.id)}
                           title="Input Meter"
+                          aria-label={`Input meter untuk ${c.nama}`}
                           className="p-2 sm:p-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 text-cyan-400 transition-colors"
                         >
                           <Gauge className="w-3.5 h-3.5" />
@@ -520,8 +532,10 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
                         {/* Bayar / Cicilan Button */}
                         {!isPencatat && (
                           <button
+                            type="button"
                             onClick={() => onSelectCustomerForPayment(c.id)}
                             title="Catat Pembayaran"
+                            aria-label={`Catat pembayaran untuk ${c.nama}`}
                             className="p-2 sm:p-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-400 transition-colors"
                           >
                             <CreditCard className="w-3.5 h-3.5" />
@@ -530,8 +544,10 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
 
                         {/* WhatsApp Tagihan */}
                         <button
+                          type="button"
                           onClick={() => handleSendWA(c)}
                           title="Kirim Tagihan via WhatsApp"
+                          aria-label={`Kirim tagihan WhatsApp untuk ${c.nama}`}
                           className="p-2 sm:p-1.5 rounded-lg bg-green-500/15 hover:bg-green-500/25 text-green-400 transition-colors"
                         >
                           <Send className="w-3.5 h-3.5" />
@@ -541,8 +557,10 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
                           <>
                             {/* Edit */}
                             <button
+                              type="button"
                               onClick={() => handleOpenEdit(c)}
                               title="Edit Pelanggan"
+                              aria-label={`Edit pelanggan ${c.nama}`}
                               className="p-2 sm:p-1.5 rounded-lg bg-slate-700/60 hover:bg-slate-700 text-slate-300 transition-colors"
                             >
                               <Edit2 className="w-3.5 h-3.5" />
@@ -550,8 +568,10 @@ export const DataPelangganView: React.FC<DataPelangganViewProps> = ({
 
                             {/* Delete */}
                             <button
+                              type="button"
                               onClick={() => handleDelete(c.id, c.nama)}
                               title="Hapus Pelanggan"
+                              aria-label={`Hapus pelanggan ${c.nama}`}
                               className="p-2 sm:p-1.5 rounded-lg bg-rose-500/10 hover:bg-rose-500/20 text-rose-400 transition-colors"
                             >
                               <Trash2 className="w-3.5 h-3.5" />

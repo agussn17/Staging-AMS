@@ -263,8 +263,11 @@ function migrasiV2(dryRun) {
   var sheetSetting = ss.getSheetByName("SETTING");
   var defaultTarif = 0;
   if (sheetSetting) {
-    var rawTarif = Number(sheetSetting.getRange("B1").getValue());
-    if (isFinite(rawTarif) && rawTarif >= 0) defaultTarif = rawTarif;
+    var rawTarifCell = sheetSetting.getRange("B1").getValue();
+    if (rawTarifCell !== "" && rawTarifCell !== null && rawTarifCell !== undefined && typeof rawTarifCell !== "boolean" && typeof rawTarifCell !== "object" && String(rawTarifCell).trim() !== "") {
+      var rawTarif = Number(rawTarifCell);
+      if (isFinite(rawTarif) && rawTarif >= 0) defaultTarif = rawTarif;
+    }
   }
 
   var sheetInput = ss.getSheetByName("INPUT METER");

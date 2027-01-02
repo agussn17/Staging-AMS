@@ -87,6 +87,11 @@ export function validatePaymentAmount(
 }
 
 const normalizeKey = (value?: string) => String(value || '').trim().toUpperCase();
+const toFiniteNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const toNonNegFinite = (value: unknown): number => Math.max(0, toFiniteNumber(value));
 
 export const PembayaranView: React.FC<PembayaranViewProps> = ({
   customers,
@@ -136,7 +141,8 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
       if (selectedId !== '') setSelectedId('');
       return;
     }
-    if (!customers.some(c => c.id === selectedId)) {
+    const normalizedSelected = normalizeKey(selectedId);
+    if (!customers.some(c => normalizeKey(c.id) === normalizedSelected)) {
       setSelectedId(customers[0]?.id || '');
     }
   }, [customers, selectedId]);
@@ -158,7 +164,8 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
   }, [customers, customerSearch]);
 
   useEffect(() => {
-    if (customerSearch.trim() && filteredCustomers.length > 0 && !filteredCustomers.some(c => c.id === selectedId)) {
+    const normalizedSelected = normalizeKey(selectedId);
+    if (customerSearch.trim() && filteredCustomers.length > 0 && !filteredCustomers.some(c => normalizeKey(c.id) === normalizedSelected)) {
       setSelectedId(filteredCustomers[0].id);
     }
   }, [customerSearch, filteredCustomers, selectedId]);
@@ -168,13 +175,13 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
   const activeMeter = meterMap.get(selectedKey);
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
 
-  const pemakaian = activeMeter ? activeMeter.pemakaian : 0;
+  const pemakaian = activeMeter ? toNonNegFinite(activeMeter.pemakaian) : 0;
   const activeTarif = resolveMeterTarif(activeMeter, settings.tarifDefault);
-  const biayaAir = activeMeter ? activeMeter.biayaAir : 0;
-  const tunggakanLalu = activeMeter ? activeMeter.tunggakanLalu : (activeCustomer ? activeCustomer.tunggakan : 0);
-  const totalTagihan = activeMeter ? activeMeter.totalTagihan : tunggakanLalu;
-  const sudahTerbayar = activeMeter ? (activeMeter.terbayar || 0) : 0;
-  const sisaBelumDibayar = activeMeter ? activeMeter.sisaTagihan : (activeCustomer ? activeCustomer.tunggakan : 0);
+  const biayaAir = activeMeter ? toNonNegFinite(activeMeter.biayaAir) : 0;
+  const tunggakanLalu = activeMeter ? toNonNegFinite(activeMeter.tunggakanLalu) : (activeCustomer ? toNonNegFinite(activeCustomer.tunggakan) : 0);
+  const totalTagihan = activeMeter ? toNonNegFinite(activeMeter.totalTagihan) : tunggakanLalu;
+  const sudahTerbayar = activeMeter ? toNonNegFinite(activeMeter.terbayar) : 0;
+  const sisaBelumDibayar = activeMeter ? toNonNegFinite(activeMeter.sisaTagihan) : (activeCustomer ? toNonNegFinite(activeCustomer.tunggakan) : 0);
 
   const [inputBayar, setInputBayar] = useState<string>(String(sisaBelumDibayar));
   const [metode, setMetode] = useState<'Tunai' | 'Transfer'>('Tunai');
@@ -341,7 +348,7 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
   const totalPeriodPaid = useMemo(() => {
     return filteredHistory
       .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode))
-      .reduce((sum, t) => sum + (t.jumlahBayar || 0), 0);
+      .reduce((sum, t) => sum + toFiniteNumber(t.jumlahBayar), 0);
   }, [filteredHistory]);
   return (
     <div className="space-y-6">
@@ -413,8 +420,8 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
                   <option value="">Pelanggan tidak ditemukan</option>
                 ) : (
                   filteredCustomers.map((c) => {
-                    const mRec = meterMap.get(String(c.id || '').trim().toUpperCase());
-                    const sisa = mRec !== undefined ? Math.max(0, Number(mRec.sisaTagihan) || 0) : Math.max(0, Number(c.tunggakan) || 0);
+                    const mRec = meterMap.get(normalizeKey(c.id));
+                    const sisa = mRec !== undefined ? toNonNegFinite(mRec.sisaTagihan) : toNonNegFinite(c.tunggakan);
                     return (
                       <option key={c.id} value={c.id}>
                         {c.id} - {c.nama} ({sisa > 0 ? `Tagihan ${formatRupiah(sisa)}` : 'LUNAS'})
@@ -844,6 +851,7 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
                                 onClick={() => onPrintReceipt(tx)}
                                 className="p-2 sm:p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-400 transition-colors cursor-pointer"
                                 title="Cetak Struk"
+                                aria-label={`Cetak struk ${tx.noTransaksi}`}
                               >
                                 <Printer className="w-3.5 h-3.5" />
                               </button>
@@ -852,6 +860,7 @@ export const PembayaranView: React.FC<PembayaranViewProps> = ({
                                 onClick={() => handleSendWA(tx)}
                                 className="p-2 sm:p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 transition-colors cursor-pointer"
                                 title="Kirim Kwitansi WA"
+                                aria-label={`Kirim kwitansi WhatsApp ${tx.noTransaksi}`}
                               >
                                 <Send className="w-3.5 h-3.5" />
                               </button>

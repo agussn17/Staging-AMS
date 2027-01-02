@@ -8,6 +8,76 @@ export interface PdfExportOptions {
   subtitle?: string;
 }
 
+export function normalizeRecordId(raw: unknown): string {
+  return String(raw ?? '').trim().toUpperCase();
+}
+
+export function buildNormalizedCustomerMap(customers: Customer[]): Map<string, Customer> {
+  const map = new Map<string, Customer>();
+  customers.forEach(c => {
+    const key = normalizeRecordId(c.id);
+    if (key && !map.has(key)) map.set(key, c);
+  });
+  return map;
+}
+
+const toFiniteNumber = (value: unknown): number => {
+  const n = Number(value);
+  return Number.isFinite(n) ? n : 0;
+};
+const toNonNegFinite = (value: unknown): number => Math.max(0, toFiniteNumber(value));
+
+export function resolvePdfRemainingBalance(m: MeterRecord, cust: Customer | undefined): number {
+  if (cust && cust.tunggakan !== undefined && cust.tunggakan !== null && Number.isFinite(Number(cust.tunggakan))) {
+    return Math.max(0, Number(cust.tunggakan));
+  }
+  if (m.sisaTagihan !== undefined && m.sisaTagihan !== null && Number.isFinite(Number(m.sisaTagihan))) {
+    return Math.max(0, Number(m.sisaTagihan));
+  }
+  return toNonNegFinite(m.totalTagihan);
+}
+
+export function buildPdfSummary(
+  customers: Customer[],
+  meterRecords: MeterRecord[],
+  transactions: PaymentTransaction[],
+  displayPeriode: string
+) {
+  const customerMap = buildNormalizedCustomerMap(customers);
+  const periodTransactions = filterTransactionsByPeriod(transactions, displayPeriode);
+  const activeTransactions = periodTransactions.filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode));
+  const totalPemakaian = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.pemakaian), 0);
+  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.biayaAir), 0);
+  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + toFiniteNumber(m.tunggakanLalu), 0);
+  const totalTagihan = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+  const totalTerbayarMeter = meterRecords.reduce((acc, m) => acc + toNonNegFinite(m.terbayar), 0);
+  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
+  const totalSisaPiutang = meterRecords.reduce((acc, m) => {
+    const cust = customerMap.get(normalizeRecordId(m.id));
+    return acc + resolvePdfRemainingBalance(m, cust);
+  }, 0);
+  const lunasCount = meterRecords.filter(m => {
+    const cust = customerMap.get(normalizeRecordId(m.id));
+    return resolvePdfRemainingBalance(m, cust) <= 0;
+  }).length;
+  const belumLunasCount = meterRecords.length - lunasCount;
+
+  return {
+    customerMap,
+    periodTransactions,
+    activeTransactions,
+    totalPemakaian,
+    totalBiayaAir,
+    totalTunggakanLalu,
+    totalTagihan,
+    totalTerbayarMeter,
+    totalKasMasuk,
+    totalSisaPiutang,
+    lunasCount,
+    belumLunasCount
+  };
+}
+
 export function exportLaporanToPDF(
   settings: SystemSettings,
   customers: Customer[],
@@ -23,25 +93,19 @@ export function exportLaporanToPDF(
   });
 
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
-  const periodTransactions = filterTransactionsByPeriod(transactions, displayPeriode);
-  const activeTransactions = periodTransactions.filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode));
-  const totalPemakaian = meterRecords.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-  const totalBiayaAir = meterRecords.reduce((acc, m) => acc + (m.biayaAir || 0), 0);
-  const totalTunggakanLalu = meterRecords.reduce((acc, m) => acc + (m.tunggakanLalu || 0), 0);
-  const totalTagihan = meterRecords.reduce((acc, m) => acc + Math.max(0, m.totalTagihan || 0), 0);
-  const totalTerbayarMeter = meterRecords.reduce((acc, m) => acc + Math.max(0, m.terbayar || 0), 0);
-  const totalKasMasuk = activeTransactions.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
-  const totalSisaPiutang = meterRecords.reduce((acc, m) => {
-    const cust = customers.find(c => c.id === m.id);
-    const sisa = cust ? Math.max(0, cust.tunggakan || 0) : Math.max(0, m.sisaTagihan ?? m.totalTagihan ?? 0);
-    return acc + sisa;
-  }, 0);
-  const lunasCount = meterRecords.filter(m => {
-    const cust = customers.find(c => c.id === m.id);
-    const sisa = cust ? Math.max(0, Number(cust.tunggakan) || 0) : Math.max(0, Number(m.sisaTagihan ?? m.totalTagihan ?? 0) || 0);
-    return sisa <= 0;
-  }).length;
-  const belumLunasCount = meterRecords.length - lunasCount;
+  const {
+    customerMap,
+    activeTransactions,
+    totalPemakaian,
+    totalBiayaAir,
+    totalTunggakanLalu,
+    totalTagihan,
+    totalTerbayarMeter,
+    totalKasMasuk,
+    totalSisaPiutang,
+    lunasCount,
+    belumLunasCount
+  } = buildPdfSummary(customers, meterRecords, transactions, displayPeriode);
 
   // Title & Header Information
   doc.setFontSize(16);
@@ -99,8 +163,8 @@ export function exportLaporanToPDF(
 
   // Prepare table data
   const tableData = meterRecords.map((m, index) => {
-    const cust = customers.find(c => c.id === m.id);
-    const sisa = cust ? Math.max(0, Number(cust.tunggakan) || 0) : Math.max(0, Number(m.sisaTagihan ?? m.totalTagihan ?? 0) || 0);
+    const cust = customerMap.get(normalizeRecordId(m.id));
+    const sisa = resolvePdfRemainingBalance(m, cust);
     const status = sisa <= 0 ? 'LUNAS' : 'BELUM LUNAS';
 
     return [

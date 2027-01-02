@@ -38,6 +38,16 @@ import {
 import { buildAllPeriodReports, filterTransactionsByPeriod } from '../../utils/periodReports';
 import { ReportPrintModal } from '../modals/ReportPrintModal';
 
+const toFiniteNumber = (raw: unknown): number => {
+  const n = Number(raw);
+  return Number.isFinite(n) ? n : 0;
+};
+
+const toNonNegFinite = (raw: unknown): number => {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+
 export function resolveReportRecordRemainingBalance(
   m: MeterRecord,
   cust: Customer | undefined,
@@ -45,17 +55,17 @@ export function resolveReportRecordRemainingBalance(
 ): number {
   if (isActivePeriod) {
     if (cust && cust.tunggakan !== undefined && cust.tunggakan !== null && Number.isFinite(Number(cust.tunggakan))) {
-      return Math.max(0, Number(cust.tunggakan) || 0);
+      return Math.max(0, Number(cust.tunggakan));
     }
     if (m.sisaTagihan !== undefined && m.sisaTagihan !== null && Number.isFinite(Number(m.sisaTagihan))) {
-      return Math.max(0, Number(m.sisaTagihan) || 0);
+      return Math.max(0, Number(m.sisaTagihan));
     }
-    return Math.max(0, Number(m.totalTagihan) || 0);
+    return toNonNegFinite(m.totalTagihan);
   }
   // Arsip periode lampau: pertahankan prioritas data arsip periode tersebut
   return cust
-    ? Math.max(0, Number(cust.tunggakan) || 0)
-    : Math.max(0, Number(m.sisaTagihan ?? m.totalTagihan ?? 0) || 0);
+    ? toNonNegFinite(cust.tunggakan)
+    : toNonNegFinite(m.sisaTagihan ?? m.totalTagihan ?? 0);
 }
 
 interface LaporanViewProps {
@@ -111,13 +121,23 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
     return isAdmin ? all : all.filter(p => p.isActive);
   }, [settings, customers, meterRecords, transactions, archivedReports, isAdmin]);
 
+  const copiedGroupTimerRef = useRef<number | null>(null);
+  useEffect(() => {
+    return () => {
+      if (copiedGroupTimerRef.current !== null) {
+        window.clearTimeout(copiedGroupTimerRef.current);
+        copiedGroupTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const periodKasById = useMemo(() => {
     const map = new Map<string, number>();
     periodOptions.forEach(opt => {
       const cleanOptPeriode = formatPeriode(opt.periode) || opt.periode;
       const optKas = filterTransactionsByPeriod(opt.transactions, cleanOptPeriode)
         .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode))
-        .reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+        .reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
       map.set(opt.id, optKas);
     });
     return map;
@@ -193,13 +213,13 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
       : 'Rekonstruksi Otomatis dari Riwayat';
 
   // Aggregates strictly scoped to the selected period (tanpa menggabungkan pembayaran bulan sebelumnya)
-  const totalPemakaian = activeMeters.reduce((acc, m) => acc + (m.pemakaian || 0), 0);
-  const totalBiayaAir = activeMeters.reduce((acc, m) => acc + (m.biayaAir || 0), 0);
-  const totalTunggakanLalu = activeMeters.reduce((acc, m) => acc + (m.tunggakanLalu || 0), 0);
-  const totalTagihan = activeMeters.reduce((acc, m) => acc + Math.max(0, m.totalTagihan || 0), 0);
-  const totalTerbayar = activeMeters.reduce((acc, m) => acc + Math.max(0, m.terbayar || 0), 0);
-  const totalPembayaranMasuk = paymentTxs.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
-  const totalPenyesuaianKas = reconciliationTxs.reduce((acc, t) => acc + (t.jumlahBayar || 0), 0);
+  const totalPemakaian = activeMeters.reduce((acc, m) => acc + toNonNegFinite(m.pemakaian), 0);
+  const totalBiayaAir = activeMeters.reduce((acc, m) => acc + toNonNegFinite(m.biayaAir), 0);
+  const totalTunggakanLalu = activeMeters.reduce((acc, m) => acc + toNonNegFinite(m.tunggakanLalu), 0);
+  const totalTagihan = activeMeters.reduce((acc, m) => acc + toNonNegFinite(m.totalTagihan), 0);
+  const totalTerbayar = activeMeters.reduce((acc, m) => acc + toNonNegFinite(m.terbayar), 0);
+  const totalPembayaranMasuk = paymentTxs.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
+  const totalPenyesuaianKas = reconciliationTxs.reduce((acc, t) => acc + toFiniteNumber(t.jumlahBayar), 0);
   const totalKasMasuk = totalPembayaranMasuk + totalPenyesuaianKas;
   const isActivePeriod = selectedReport.source === 'active';
   const isReconstructed = selectedReport.source === 'reconstructed';
@@ -349,7 +369,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
       const m = activeMeterMap.get(String(c.id || '').trim().toUpperCase());
       const effectiveTunggakan = m
         ? resolveReportRecordRemainingBalance(m, c, true)
-        : Math.max(0, Number(c.tunggakan) || 0);
+        : toNonNegFinite(c.tunggakan);
       return { ...c, tunggakan: effectiveTunggakan };
     });
   }, [activeCustomers, activeMeterMap, isActivePeriod]);
@@ -367,7 +387,13 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
     const copied = await copyTextToClipboard(text);
     if (copied) {
       setIsCopiedGroup(true);
-      setTimeout(() => setIsCopiedGroup(false), 2500);
+      if (copiedGroupTimerRef.current !== null) {
+        window.clearTimeout(copiedGroupTimerRef.current);
+      }
+      copiedGroupTimerRef.current = window.setTimeout(() => {
+        copiedGroupTimerRef.current = null;
+        setIsCopiedGroup(false);
+      }, 2500);
     } else {
       onShowToast?.('Gagal menyalin ringkasan ke clipboard.', 'error', 'Gagal Menyalin');
     }
@@ -424,6 +450,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
         {isAdmin && (
           <div className="flex flex-wrap items-center gap-2 self-start lg:self-auto">
             <button
+              type="button"
               onClick={handleCopyGroupWhatsApp}
               className={`font-semibold text-xs px-3 py-2 rounded-xl flex items-center gap-1.5 border transition-all active:scale-95 ${
                 isCopiedGroup
@@ -445,13 +472,16 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
               )}
             </button>
             <button
+              type="button"
               onClick={handleShareGroupWhatsApp}
               className="p-2 bg-green-500/20 hover:bg-green-500/30 text-green-300 border border-green-500/30 rounded-xl transition-colors"
               title="Buka WhatsApp & Kirim Ringkasan Daftar ke Grup"
+              aria-label="Buka WhatsApp dan kirim ringkasan daftar ke grup"
             >
               <Send className="w-3.5 h-3.5" />
             </button>
             <button
+              type="button"
               onClick={handleDownloadPDF}
               className="bg-cyan-600 hover:bg-cyan-500 text-white font-semibold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-cyan-600/30 transition-all active:scale-95 cursor-pointer"
               title="Download file PDF resmi landscape periode terpilih"
@@ -460,6 +490,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
               <span>Download PDF</span>
             </button>
             <button
+              type="button"
               onClick={() => {
                 if (hasActiveFilter) {
                   onShowToast?.(
@@ -477,6 +508,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
               <span>Cetak / Preview A4</span>
             </button>
             <button
+              type="button"
               onClick={handleExportExcel}
               className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold text-xs px-3.5 py-2 rounded-xl flex items-center gap-1.5 shadow-md shadow-emerald-600/30 transition-all active:scale-95 cursor-pointer"
               title="Download laporan periode terpilih dalam format Excel (.xlsx)"
@@ -717,6 +749,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
 
         <div className="flex items-center gap-1 bg-slate-800 p-1 rounded-xl border border-slate-700 overflow-x-auto">
           <button
+            type="button"
             onClick={() => setStatusFilter('ALL')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
               statusFilter === 'ALL' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'
@@ -725,6 +758,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
             Semua
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('LUNAS')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
               statusFilter === 'LUNAS' ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-400'
@@ -733,6 +767,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
             Lunas
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('BELUM LUNAS')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
               statusFilter === 'BELUM LUNAS' ? 'bg-rose-500/20 text-rose-300' : 'text-slate-400'
@@ -741,6 +776,7 @@ export const LaporanView: React.FC<LaporanViewProps> = ({
             Belum Lunas
           </button>
           <button
+            type="button"
             onClick={() => setStatusFilter('BELUM INPUT')}
             className={`px-3 py-1.5 rounded-lg text-xs font-semibold whitespace-nowrap ${
               statusFilter === 'BELUM INPUT' ? 'bg-amber-500/20 text-amber-300' : 'text-slate-400'

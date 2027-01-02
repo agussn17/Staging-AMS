@@ -1714,7 +1714,7 @@ function getTarifDefault() {
   var sheetSetting = ss.getSheetByName("SETTING");
   if (!sheetSetting) return 19000;
   var rawTarif = sheetSetting.getRange("B1").getValue();
-  if (rawTarif === "" || rawTarif === null || rawTarif === undefined) return 19000;
+  if (rawTarif === "" || rawTarif === null || rawTarif === undefined || typeof rawTarif === "boolean" || String(rawTarif).trim() === "") return 19000;
   var numTarif = Number(rawTarif);
   return (isFinite(numTarif) && numTarif >= 0) ? numTarif : 19000;
 }
@@ -1723,7 +1723,11 @@ function getBatasLonjakan_(ss) {
   var targetSs = ss || SpreadsheetApp.getActiveSpreadsheet();
   var sheetSetting = targetSs ? targetSs.getSheetByName("SETTING") : null;
   if (!sheetSetting) return DEFAULT_BATAS_LONJAKAN;
-  var val = Number(sheetSetting.getRange("B8").getValue());
+  var rawBatas = sheetSetting.getRange("B8").getValue();
+  if (rawBatas === "" || rawBatas === null || rawBatas === undefined || typeof rawBatas === "boolean" || typeof rawBatas === "object" || String(rawBatas).trim() === "") {
+    return DEFAULT_BATAS_LONJAKAN;
+  }
+  var val = Number(rawBatas);
   return (isFinite(val) && val > 0) ? val : DEFAULT_BATAS_LONJAKAN;
 }
 
@@ -1740,14 +1744,18 @@ function sinkronkanStatusPelanggan(ss, idPelanggan, statusTagihan, sisaTagihan, 
   var normalizedId = String(idPelanggan || "").trim().toUpperCase();
   var hints = rowHints && typeof rowHints === "object" ? rowHints : {};
   var customerRow = -1;
-  var tunggakan = sisaTagihan === undefined ? 0 : Math.max(0, Number(sisaTagihan) || 0);
+  var toSafeNonNeg = function(val) {
+    var n = Number(val);
+    return (isFinite(n) && n >= 0) ? n : 0;
+  };
+  var tunggakan = sisaTagihan === undefined ? 0 : toSafeNonNeg(sisaTagihan);
 
   if (sheetPelanggan) {
     if (typeof hints.customerRow === "number") {
       if (hints.customerRow > 1) {
         customerRow = hints.customerRow;
         if (sisaTagihan === undefined) {
-          tunggakan = Math.max(0, Number(sheetPelanggan.getRange(customerRow, 4).getValue()) || 0);
+          tunggakan = toSafeNonNeg(sheetPelanggan.getRange(customerRow, 4).getValue());
         } else {
           sheetPelanggan.getRange(customerRow, 4).setValue(tunggakan);
         }
@@ -1758,8 +1766,8 @@ function sinkronkanStatusPelanggan(ss, idPelanggan, statusTagihan, sisaTagihan, 
         if (String(dataPelanggan[i][0]).trim().toUpperCase() === normalizedId) {
           customerRow = i + 1;
           tunggakan = sisaTagihan === undefined
-            ? Math.max(0, Number(dataPelanggan[i][3]) || 0)
-            : Math.max(0, Number(sisaTagihan) || 0);
+            ? toSafeNonNeg(dataPelanggan[i][3])
+            : toSafeNonNeg(sisaTagihan);
           if (sisaTagihan !== undefined) sheetPelanggan.getRange(customerRow, 4).setValue(tunggakan);
           break;
         }
@@ -1835,10 +1843,11 @@ function cariPelangganSaldo(ss, idPelanggan) {
       if (match) {
         throw new Error("Ditemukan ID pelanggan duplikat '" + idPelanggan + "' di DATA PELANGGAN. Perbaiki duplikasi terlebih dahulu.");
       }
+      var rawSaldo = Number(rows[i][3]);
       match = {
         row: i + 1,
         nama: rows[i][1],
-        saldo: Math.max(0, Number(rows[i][3]) || 0)
+        saldo: (isFinite(rawSaldo) && rawSaldo >= 0) ? rawSaldo : 0
       };
     }
   }

@@ -134,6 +134,14 @@ function isValidCalendarDate(year: number, month: number, day: number): boolean 
   return d.getUTCFullYear() === year && d.getUTCMonth() === month - 1 && d.getUTCDate() === day;
 }
 
+function isValidClockTime(hour: number, minute: number, second: number): boolean {
+  return (
+    Number.isInteger(hour) && hour >= 0 && hour <= 23 &&
+    Number.isInteger(minute) && minute >= 0 && minute <= 59 &&
+    Number.isInteger(second) && second >= 0 && second <= 59
+  );
+}
+
 export function formatTanggal(value?: unknown): string {
   if (value === null || value === undefined) return '';
 
@@ -159,10 +167,11 @@ export function formatTanggal(value?: unknown): string {
     const month = parseInt(ymdMatch[2], 10);
     const day = parseInt(ymdMatch[3], 10);
     if (!isValidCalendarDate(year, month, day)) return '';
-    const hh = ymdMatch[4] !== undefined ? pad2(parseInt(ymdMatch[4], 10)) : '00';
-    const mm = ymdMatch[5] !== undefined ? pad2(parseInt(ymdMatch[5], 10)) : '00';
-    const ss = ymdMatch[6] !== undefined ? pad2(parseInt(ymdMatch[6], 10)) : '00';
-    return `${year}-${pad2(month)}-${pad2(day)} ${hh}:${mm}:${ss}`;
+    const hour = ymdMatch[4] !== undefined ? parseInt(ymdMatch[4], 10) : 0;
+    const minute = ymdMatch[5] !== undefined ? parseInt(ymdMatch[5], 10) : 0;
+    const second = ymdMatch[6] !== undefined ? parseInt(ymdMatch[6], 10) : 0;
+    if (!isValidClockTime(hour, minute, second)) return '';
+    return `${year}-${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
   }
 
   // 2. "DD/MM/YYYY" or "DD-MM-YYYY" with optional "HH:mm[:ss]"
@@ -174,10 +183,11 @@ export function formatTanggal(value?: unknown): string {
     const month = parseInt(dmyMatch[2], 10);
     const year = parseInt(dmyMatch[3], 10);
     if (!isValidCalendarDate(year, month, day)) return '';
-    const hh = dmyMatch[4] !== undefined ? pad2(parseInt(dmyMatch[4], 10)) : '00';
-    const mm = dmyMatch[5] !== undefined ? pad2(parseInt(dmyMatch[5], 10)) : '00';
-    const ss = dmyMatch[6] !== undefined ? pad2(parseInt(dmyMatch[6], 10)) : '00';
-    return `${year}-${pad2(month)}-${pad2(day)} ${hh}:${mm}:${ss}`;
+    const hour = dmyMatch[4] !== undefined ? parseInt(dmyMatch[4], 10) : 0;
+    const minute = dmyMatch[5] !== undefined ? parseInt(dmyMatch[5], 10) : 0;
+    const second = dmyMatch[6] !== undefined ? parseInt(dmyMatch[6], 10) : 0;
+    if (!isValidClockTime(hour, minute, second)) return '';
+    return `${year}-${pad2(month)}-${pad2(day)} ${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
   }
 
   // 3. Long JS Date string e.g. "Thu Dec 10 2026 21:26:39 GMT+0700 (Waktu Indonesia Barat)"
@@ -216,10 +226,11 @@ export function formatTanggal(value?: unknown): string {
           return formatDateTimeInJakarta(parsedAlt);
         }
       }
-      const hh = jsLongMatch[4] !== undefined ? pad2(parseInt(jsLongMatch[4], 10)) : '00';
-      const mm = jsLongMatch[5] !== undefined ? pad2(parseInt(jsLongMatch[5], 10)) : '00';
-      const ss = jsLongMatch[6] !== undefined ? pad2(parseInt(jsLongMatch[6], 10)) : '00';
-      return `${yearNum}-${pad2(monthNum)}-${pad2(dayNum)} ${hh}:${mm}:${ss}`;
+      const hour = jsLongMatch[4] !== undefined ? parseInt(jsLongMatch[4], 10) : 0;
+      const minute = jsLongMatch[5] !== undefined ? parseInt(jsLongMatch[5], 10) : 0;
+      const second = jsLongMatch[6] !== undefined ? parseInt(jsLongMatch[6], 10) : 0;
+      if (!isValidClockTime(hour, minute, second)) return '';
+      return `${yearNum}-${pad2(monthNum)}-${pad2(dayNum)} ${pad2(hour)}:${pad2(minute)}:${pad2(second)}`;
     }
   }
 
@@ -233,16 +244,18 @@ export function formatTanggal(value?: unknown): string {
 }
 
 export function formatRupiah(amount: number): string {
+  const num = Number(amount);
   return new Intl.NumberFormat('id-ID', {
     style: 'currency',
     currency: 'IDR',
     minimumFractionDigits: 0,
     maximumFractionDigits: 0
-  }).format(amount || 0);
+  }).format(Number.isFinite(num) ? num : 0);
 }
 
 export function formatNumber(num: number): string {
-  return new Intl.NumberFormat('id-ID').format(num || 0);
+  const n = Number(num);
+  return new Intl.NumberFormat('id-ID').format(Number.isFinite(n) ? n : 0);
 }
 
 export function generateWhatsAppMessage(params: {
@@ -265,7 +278,8 @@ export function generateWhatsAppMessage(params: {
   catatan?: string;
   usageOnly?: boolean;
 }): string {
-  const isBayar = params.jumlahBayar !== undefined && params.jumlahBayar > 0;
+  const rawJumlahBayar = params.jumlahBayar !== undefined ? Number(params.jumlahBayar) : NaN;
+  const isBayar = Number.isFinite(rawJumlahBayar) && rawJumlahBayar > 0;
   const displayPeriode = formatPeriode(params.periode) || params.periode;
   const namaUsahaClean = params.namaUsaha?.trim();
   const headerPrefix = namaUsahaClean ? `*${namaUsahaClean.toUpperCase()}*\n` : '';
@@ -305,16 +319,19 @@ Rincian Meter:
 Terima kasih.`;
   }
 
-  const paid = Math.max(0, Number(params.sudahDibayar) || 0);
+  const safeTotal = Number.isFinite(Number(params.totalTagihan)) ? Number(params.totalTagihan) : 0;
+  const rawPaid = Number(params.sudahDibayar);
+  const paid = Number.isFinite(rawPaid) && rawPaid > 0 ? rawPaid : 0;
   const hasExplicitSisa = params.sisaTunggakan !== undefined && params.sisaTunggakan !== null;
-  const sisa = hasExplicitSisa
-    ? Math.max(0, Number(params.sisaTunggakan) || 0)
-    : Math.max(0, params.totalTagihan - paid);
-  const showBalanceBreakdown = (paid > 0) || (hasExplicitSisa && sisa !== Math.max(0, params.totalTagihan));
+  const rawSisa = hasExplicitSisa ? Number(params.sisaTunggakan) : NaN;
+  const sisa = hasExplicitSisa && Number.isFinite(rawSisa)
+    ? Math.max(0, rawSisa)
+    : Math.max(0, safeTotal - paid);
+  const showBalanceBreakdown = (paid > 0) || (hasExplicitSisa && sisa !== Math.max(0, safeTotal));
   const summarySection = showBalanceBreakdown
-    ? `Total Tagihan : ${formatRupiah(params.totalTagihan)}${paid > 0 ? `\nSudah Dibayar : ${formatRupiah(paid)}` : ''}
+    ? `Total Tagihan : ${formatRupiah(safeTotal)}${paid > 0 ? `\nSudah Dibayar : ${formatRupiah(paid)}` : ''}
 ${sisa <= 0 ? '*STATUS : LUNAS ✅*' : `*SISA TAGIHAN : ${formatRupiah(sisa)}*`}`
-    : `*TOTAL TAGIHAN : ${formatRupiah(params.totalTagihan)}*`;
+    : `*TOTAL TAGIHAN : ${formatRupiah(safeTotal)}*`;
 
   return `${headerPrefix}*TAGIHAN PEMAKAIAN AIR*
 ----------------------------------------
@@ -339,7 +356,13 @@ export function generateGroupSummaryWhatsApp(
   records: { nama: string; totalTagihan: number; sisaTagihan?: number }[],
   periode: string
 ): string {
-  const unpaid = records.filter(r => (r.sisaTagihan !== undefined ? r.sisaTagihan : r.totalTagihan) > 0);
+  const resolveBalance = (r: { totalTagihan: number; sisaTagihan?: number }): number => {
+    const raw = Number(r.sisaTagihan !== undefined ? r.sisaTagihan : r.totalTagihan);
+    return Number.isFinite(raw) && raw > 0 ? raw : 0;
+  };
+  const unpaid = records
+    .map(r => ({ nama: r.nama, sisa: resolveBalance(r) }))
+    .filter(r => r.sisa > 0);
   const displayPeriode = (formatPeriode(periode) || periode).toUpperCase();
   
   if (unpaid.length === 0) {
@@ -350,9 +373,8 @@ export function generateGroupSummaryWhatsApp(
   let totalSemua = 0;
 
   unpaid.forEach((r, idx) => {
-    const sisa = r.sisaTagihan !== undefined ? r.sisaTagihan : r.totalTagihan;
-    totalSemua += sisa;
-    text += `${idx + 1}. ${r.nama} : ${formatRupiah(sisa)}\n`;
+    totalSemua += r.sisa;
+    text += `${idx + 1}. ${r.nama} : ${formatRupiah(r.sisa)}\n`;
   });
 
   text += `----------------------------------------\n`;

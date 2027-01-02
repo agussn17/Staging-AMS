@@ -6,7 +6,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { PaymentTransaction, SystemSettings } from '../../types';
-import { formatPeriode, formatRupiah } from '../../utils/formatters';
+import { formatPeriode, formatRupiah, isRevisionLogMethod } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
 import { useModalDialog } from '../../hooks/useModalDialog';
 
@@ -41,7 +41,8 @@ export function summarizeCashBreakdown(activeTransactions: PaymentTransaction[])
   let totalPenyesuaian = 0;
   let totalLainnya = 0;
   for (const t of activeTransactions) {
-    const amt = Number(t.jumlahBayar) || 0;
+    const rawAmt = Number(t.jumlahBayar);
+    const amt = Number.isFinite(rawAmt) ? rawAmt : 0;
     totalKasSistem += amt;
     const metode = String(t.metode || '').trim().toUpperCase();
     if (metode === 'TUNAI') {
@@ -101,8 +102,8 @@ export const CashReconciliationModal: React.FC<CashReconciliationModalProps> = (
 }) => {
   const displayPeriode = settings?.periodeAktif ? (formatPeriode(settings.periodeAktif) || settings.periodeAktif) : '';
   const scopedTransactions = displayPeriode ? filterTransactionsByPeriod(transactions, displayPeriode) : transactions;
-  const activeTransactions = scopedTransactions.filter(t =>
-    !t.isCancelled && !['REVISI METER', 'REVISI PEMBAYARAN'].includes(String(t.metode || '').toUpperCase())
+  const activeTransactions = scopedTransactions.filter(
+    t => !t.isCancelled && !isRevisionLogMethod(t.metode)
   );
   const breakdown = summarizeCashBreakdown(activeTransactions);
   const { totalKasSistem, totalTunai, totalTransfer, totalPenyesuaian, totalLainnya } = breakdown;
@@ -145,9 +146,13 @@ export const CashReconciliationModal: React.FC<CashReconciliationModalProps> = (
 
   useEffect(() => () => clearCloseTimer(), []);
 
-  useModalDialog(isOpen, () => {
-    if (!isSubmitting) onClose();
-  });
+  const dialogRef = useModalDialog(
+    isOpen,
+    () => {
+      if (!isSubmitting) onClose();
+    },
+    isSubmitting
+  );
 
   if (!isOpen) return null;
 
@@ -231,6 +236,7 @@ export const CashReconciliationModal: React.FC<CashReconciliationModalProps> = (
 
   return (
     <div
+      ref={dialogRef}
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-3 sm:p-4 overflow-y-auto"
@@ -528,7 +534,8 @@ export const CashReconciliationModal: React.FC<CashReconciliationModalProps> = (
                     </tr>
                   ) : (
                     activeTransactions.map(t => {
-                      const amt = Number(t.jumlahBayar) || 0;
+                      const rawAmt = Number(t.jumlahBayar);
+                      const amt = Number.isFinite(rawAmt) ? rawAmt : 0;
                       return (
                         <tr
                           key={t.noTransaksi}

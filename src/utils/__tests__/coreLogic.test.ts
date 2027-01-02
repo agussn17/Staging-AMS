@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { extractDriveFileId, formatPeriode, formatTanggal, generateWhatsAppMessage, isFrozenMeterTarif, isSafeImageSrc, isSafeMeterPhotoRef, isValidGasWebAppUrl, resolveMeterTarif, sanitizeSpreadsheetFormulaValue } from '../formatters';
+import { extractDriveFileId, formatNumber, formatPeriode, formatRupiah, formatTanggal, generateGroupSummaryWhatsApp, generateWhatsAppMessage, isFrozenMeterTarif, isSafeImageSrc, isSafeMeterPhotoRef, isValidGasWebAppUrl, resolveMeterTarif, sanitizeSpreadsheetFormulaValue } from '../formatters';
 import { generateSetupGsCode } from '../appsScriptCode';
 import { hashPasswordLocal, hashPasswordSha256, normalizeUserRole, validateNewPassword, verifyLocalUserPassword } from '../auth';
 import { parseCashReconciliationInput, summarizeCashBreakdown } from '../../components/modals/CashReconciliationModal';
@@ -12,6 +12,9 @@ import { resolveReceiptMeterContext } from '../../components/views/RiwayatPembay
 import { validateMeterReadingInput } from '../../components/views/InputMeterView';
 import { validatePaymentAmount } from '../../components/views/PembayaranView';
 import { validateSystemSettingsInput } from '../../components/views/SettingView';
+import { buildPdfSummary, resolvePdfRemainingBalance } from '../pdfGenerator';
+import { computeDashboardKpis } from '../../components/views/DashboardView';
+import { getFocusableElements, getNextTrapFocusIndex } from '../../hooks/useModalDialog';
 import {
   classifyOfflineOwner,
   clearOfflineDeadLetters,
@@ -5898,4 +5901,1060 @@ describe('Audit Mendalam Putaran 2: Tarif Beku 0 & Rekonstruksi Periode', () => 
       }).ok
     ).toBe(false);
   });
+
+  it('normalizes customer IDs and excludes revision logs in buildPdfSummary', () => {
+    const customers = [
+      { id: ' a001 ', nama: 'Budi', meterAwal: 100, tunggakan: 0, status: 'LUNAS' as const },
+      { id: 'A002', nama: 'Siti', meterAwal: 50, tunggakan: 25000, status: 'BELUM LUNAS' as const }
+    ];
+    const meters = [
+      {
+        id: 'a001',
+        nama: 'Budi',
+        meterLalu: 100,
+        meterKini: 110,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: 0,
+        totalTagihan: -5000,
+        status: 'BELUM LUNAS' as const,
+        terbayar: 50000,
+        sisaTagihan: 50000,
+        isRecorded: true
+      },
+      {
+        id: ' a002 ',
+        nama: 'Siti',
+        meterLalu: 50,
+        meterKini: 55,
+        pemakaian: 5,
+        tarif: 5000,
+        biayaAir: 25000,
+        tunggakanLalu: 0,
+        totalTagihan: 25000,
+        status: 'BELUM LUNAS' as const,
+        terbayar: 0,
+        sisaTagihan: 25000,
+        isRecorded: true
+      }
+    ];
+    const txs = [
+      {
+        noTransaksi: 'TRX-202612-001',
+        tanggal: '2026-12-10 10:00:00',
+        idPelanggan: 'a001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: 50000,
+        sisaTunggakan: 0,
+        metode: 'TUNAI' as const,
+        statusPembayaran: 'LUNAS' as const,
+        kasir: 'Admin',
+        keterangan: 'Bayar'
+      },
+      {
+        noTransaksi: 'TRX-202612-REV',
+        tanggal: '2026-12-11 10:00:00',
+        idPelanggan: 'a001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: 50000,
+        sisaTunggakan: 0,
+        metode: 'REVISI PEMBAYARAN' as const,
+        statusPembayaran: 'LUNAS' as const,
+        kasir: 'Admin',
+        keterangan: 'Log revisi'
+      }
+    ];
+
+    const summary = buildPdfSummary(customers, meters, txs, 'Desember 2026');
+    expect(summary.totalTagihan).toBe(25000);
+    expect(summary.totalSisaPiutang).toBe(25000);
+    expect(summary.lunasCount).toBe(1);
+    expect(summary.belumLunasCount).toBe(1);
+    expect(summary.totalKasMasuk).toBe(50000);
+    expect(resolvePdfRemainingBalance(meters[0], customers[0])).toBe(0);
+  });
+
+  it('ignores orphaned meter rows and clamps negative totals in computeDashboardKpis', () => {
+    const customers = [
+      { id: 'A001', nama: 'Budi', meterAwal: 100, tunggakan: 0, status: 'LUNAS' as const },
+      { id: 'A002', nama: 'Siti', meterAwal: 50, tunggakan: 10000, status: 'BELUM LUNAS' as const }
+    ];
+    const meters = [
+      {
+        id: ' a001 ',
+        nama: 'Budi',
+        meterLalu: 100,
+        meterKini: 110,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: 0,
+        totalTagihan: 50000,
+        status: 'LUNAS' as const,
+        terbayar: 50000,
+        sisaTagihan: 0,
+        isRecorded: true
+      },
+      {
+        id: 'ORPHAN-99',
+        nama: 'Hapus',
+        meterLalu: 0,
+        meterKini: 10,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: 0,
+        totalTagihan: -20000,
+        status: 'BELUM LUNAS' as const,
+        terbayar: 0,
+        sisaTagihan: 50000,
+        isRecorded: true
+      }
+    ];
+    const txs = [
+      {
+        noTransaksi: 'TRX-202612-001',
+        tanggal: '2026-12-10 10:00:00',
+        idPelanggan: 'A001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: 50000,
+        sisaTunggakan: 0,
+        metode: 'TUNAI' as const,
+        statusPembayaran: 'LUNAS' as const,
+        kasir: 'Admin',
+        keterangan: 'Bayar'
+      },
+      {
+        noTransaksi: 'TRX-202612-REV',
+        tanggal: '2026-12-11 10:00:00',
+        idPelanggan: 'A001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: 99000,
+        sisaTunggakan: 0,
+        metode: 'REVISI METER' as const,
+        statusPembayaran: 'LUNAS' as const,
+        kasir: 'Admin',
+        keterangan: 'Log revisi'
+      }
+    ];
+
+    const kpis = computeDashboardKpis(customers, meters, txs, 'Desember 2026');
+    expect(kpis.totalPelanggan).toBe(2);
+    expect(kpis.recordedMetersCount).toBe(1);
+    expect(kpis.unrecordedMetersCount).toBe(1);
+    expect(kpis.totalTagihanBerjalan).toBe(50000);
+    expect(kpis.totalKasMasuk).toBe(50000);
+    expect(kpis.totalTunggakan).toBe(10000);
+  });
+
+  it('normalizes customer IDs when computing remaining debt in buildAllPeriodsSummaryRows', () => {
+    const rows = buildAllPeriodsSummaryRows('BANYU', [
+      {
+        periode: 'Desember 2026',
+        sourceLabel: 'Aktif',
+        settings: {
+          tarifDefault: 5000,
+          namaUsaha: 'BANYU',
+          periodeAktif: 'Desember 2026',
+          alamatUsaha: '-',
+          kontakHp: '-',
+          catatanStruk: '-',
+          namaBankRek: '-'
+        },
+        customers: [
+          { id: ' a001 ', nama: 'Budi', meterAwal: 100, tunggakan: 0, status: 'LUNAS' as const }
+        ],
+        meterRecords: [
+          {
+            id: 'A001',
+            nama: 'Budi',
+            meterLalu: 100,
+            meterKini: 110,
+            pemakaian: 10,
+            tarif: 5000,
+            biayaAir: 50000,
+            tunggakanLalu: 0,
+            totalTagihan: 50000,
+            status: 'BELUM LUNAS' as const,
+            terbayar: 50000,
+            sisaTagihan: 50000,
+            isRecorded: true
+          }
+        ],
+        transactions: []
+      }
+    ]);
+    // Header at row index 3, first data row at index 4, column index 9 = Sisa Piutang
+    expect(rows[4]?.[9]).toBe(0);
+  });
+
+  it('computes Tab and Shift+Tab wrap-around indices for modal focus trapping', () => {
+    expect(getNextTrapFocusIndex(0, 0, false)).toBeNull();
+    expect(getNextTrapFocusIndex(-1, 3, false)).toBe(0);
+    expect(getNextTrapFocusIndex(2, 3, false)).toBe(0);
+    expect(getNextTrapFocusIndex(0, 3, false)).toBeNull();
+    expect(getNextTrapFocusIndex(0, 3, true)).toBe(2);
+    expect(getNextTrapFocusIndex(-1, 3, true)).toBe(2);
+    expect(getNextTrapFocusIndex(2, 3, true)).toBeNull();
+  });
+
+  it('filters disabled, hidden, aria-hidden, and negative-tabindex elements in getFocusableElements', () => {
+    expect(getFocusableElements(null)).toEqual([]);
+    const makeEl = (opts: {
+      hidden?: boolean;
+      ariaHidden?: string | null;
+      tabIndex?: number;
+      inHiddenAncestor?: boolean;
+    }) =>
+      ({
+        hidden: Boolean(opts.hidden),
+        tabIndex: opts.tabIndex ?? 0,
+        getAttribute: (name: string) => (name === 'aria-hidden' ? opts.ariaHidden ?? null : null),
+        closest: () => (opts.inHiddenAncestor ? {} : null)
+      }) as unknown as HTMLElement;
+
+    const visibleBtn = makeEl({});
+    const hiddenBtn = makeEl({ hidden: true });
+    const ariaHiddenBtn = makeEl({ ariaHidden: 'true' });
+    const negativeTabBtn = makeEl({ tabIndex: -1 });
+    const insideInertBtn = makeEl({ inHiddenAncestor: true });
+
+    const fakeContainer = {
+      querySelectorAll: () => [visibleBtn, hiddenBtn, ariaHiddenBtn, negativeTabBtn, insideInertBtn]
+    } as unknown as HTMLElement;
+
+    expect(getFocusableElements(fakeContainer)).toEqual([visibleBtn]);
+  });
+
+  it('rejects customer debt exceeding 999.999.999 in parseBulkCustomersText', () => {
+    const result = parseBulkCustomersText('Budi\t100\t1000000000\nSiti\t50\t999999999', []);
+    expect(result.parsed).toHaveLength(1);
+    expect(result.parsed[0]?.nama).toBe('Siti');
+    expect(result.parsed[0]?.tunggakan).toBe(999999999);
+    expect(result.errors).toHaveLength(1);
+    expect(result.errors[0]?.message).toContain('999.999.999');
+  });
+
+  it('escapes Unicode line terminators and guards non-finite meterKini in generateSetupGsCode', () => {
+    const template = [
+      '["Nama Usaha", "AIR"]',
+      'var customerData = [];',
+      'var meterData = [];',
+      'var sample = [];',
+      'var txData = [];'
+    ].join('\n');
+    const code = generateSetupGsCode(
+      template,
+      {
+        tarifDefault: 5000,
+        namaUsaha: 'BANYU\u2028TEST\u2029',
+        periodeAktif: 'Desember 2026',
+        alamatUsaha: '-',
+        kontakHp: '-',
+        catatanStruk: '-',
+        namaBankRek: '-'
+      },
+      [{ id: 'A001', nama: 'Budi', meterAwal: 100, tunggakan: 0, status: 'LUNAS' }],
+      [
+        {
+          id: 'A001',
+          nama: 'Budi',
+          meterLalu: 100,
+          meterKini: Number.NaN,
+          pemakaian: 0,
+          tarif: 5000,
+          biayaAir: 0,
+          tunggakanLalu: 0,
+          totalTagihan: 0,
+          status: 'BELUM INPUT',
+          terbayar: 0,
+          sisaTagihan: 0,
+          isRecorded: true
+        }
+      ],
+      []
+    );
+    expect(code).not.toContain('\u2028');
+    expect(code).not.toContain('\u2029');
+    expect(code).toContain('\\u2028');
+    expect(code).toContain('\\u2029');
+    expect(code).not.toContain('NaN');
+  });
+
+  it('guards formatRupiah, formatNumber, and generateGroupSummaryWhatsApp against non-finite numbers', () => {
+    expect(formatRupiah(Number.POSITIVE_INFINITY)).toBe(formatRupiah(0));
+    expect(formatRupiah(Number.NEGATIVE_INFINITY)).toBe(formatRupiah(0));
+    expect(formatRupiah(Number.NaN)).toBe(formatRupiah(0));
+    expect(formatNumber(Number.POSITIVE_INFINITY)).toBe('0');
+    expect(formatNumber(Number.NEGATIVE_INFINITY)).toBe('0');
+    expect(formatNumber(Number.NaN)).toBe('0');
+
+    const summary = generateGroupSummaryWhatsApp(
+      [
+        { nama: 'Inf', totalTagihan: Number.POSITIVE_INFINITY },
+        { nama: 'Nan', totalTagihan: Number.NaN },
+        { nama: 'Neg', totalTagihan: -5000 },
+        { nama: 'Budi', totalTagihan: 50000, sisaTagihan: 30000 }
+      ],
+      'Desember 2026'
+    );
+    expect(summary).toContain('1. Budi :');
+    expect(summary).not.toContain('Inf');
+    expect(summary).not.toContain('Nan');
+    expect(summary).not.toContain('Neg');
+    expect(summary).toContain(formatRupiah(30000));
+  });
+
+  it('rejects out-of-range clock times in formatTanggal while preserving valid boundary times', () => {
+    expect(formatTanggal('2026-12-10 99:99:99')).toBe('');
+    expect(formatTanggal('10/12/2026 24:00:00')).toBe('');
+    expect(formatTanggal('Dec 10, 2026 12:60:00')).toBe('');
+    expect(formatTanggal('2026-12-10 23:59:59')).toBe('2026-12-10 23:59:59');
+    expect(formatTanggal('10/12/2026 00:00:00')).toBe('2026-12-10 00:00:00');
+  });
+
+  it('rolls back queued item in retryDeadLetterItem when dead-letter storage write fails', () => {
+    const store = new Map<string, string>();
+    const deadEntry = [
+      {
+        action: 'saveMeter',
+        message: 'Ditolak sementara',
+        at: '2026-12-15T05:00:00.000Z',
+        payload: { action: 'saveMeter', id: 'A001' },
+        username: 'admin'
+      }
+    ];
+    store.set('air_system_offline_dead_v1', JSON.stringify(deadEntry));
+    store.set('air_system_offline_queue_v1', JSON.stringify([]));
+    let failDeadWrite = true;
+    vi.stubGlobal('localStorage', {
+      getItem: (key: string) => store.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        if (key === 'air_system_offline_dead_v1' && failDeadWrite) {
+          throw new Error('QuotaExceededError');
+        }
+        store.set(key, String(value));
+      },
+      removeItem: (key: string) => { store.delete(key); },
+      clear: () => { store.clear(); },
+      key: (index: number) => Array.from(store.keys())[index] ?? null,
+      get length() { return store.size; }
+    });
+    try {
+      setOfflineContext({ username: 'admin', periode: 'Desember 2026' });
+      expect(retryDeadLetterItem({ at: '2026-12-15T05:00:00.000Z', action: 'saveMeter' })).toBe(false);
+      expect(loadOfflineQueue()).toHaveLength(0);
+      expect(loadDeadLetters()).toHaveLength(1);
+
+      failDeadWrite = false;
+      expect(retryDeadLetterItem({ at: '2026-12-15T05:00:00.000Z', action: 'saveMeter' })).toBe(true);
+      expect(loadOfflineQueue()).toHaveLength(1);
+      expect(loadDeadLetters()).toHaveLength(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('guards shiftMonthKey against non-finite deltaMonths and truncates fractional deltas', () => {
+    expect(shiftMonthKey('2026-12', Number.NaN)).toBe('2026-12');
+    expect(shiftMonthKey('2026-12', Number.POSITIVE_INFINITY)).toBe('2026-12');
+    expect(shiftMonthKey('2026-12', Number.NEGATIVE_INFINITY)).toBe('2026-12');
+    expect(shiftMonthKey('2026-12', 1.9)).toBe('2027-01');
+    expect(shiftMonthKey('2026-01', -1.9)).toBe('2025-12');
+  });
+
+  it('excludes case/whitespace SYS rows and guards non-finite amounts in reconstructReportForMonthKey', () => {
+    const report = reconstructReportForMonthKey(
+      '2026-11',
+      {
+        tarifDefault: 5000,
+        namaUsaha: 'BANYU',
+        periodeAktif: 'Desember 2026',
+        alamatUsaha: '-',
+        kontakHp: '-',
+        catatanStruk: '-',
+        namaBankRek: '-'
+      },
+      [{ id: 'A001', nama: 'Budi', meterAwal: 100, tunggakan: 20000, status: 'BELUM LUNAS' }],
+      [],
+      [
+        {
+          noTransaksi: 'TRX-202611-001',
+          tanggal: '2026-11-10 09:00:00',
+          idPelanggan: ' sys ',
+          namaPelanggan: 'Sistem',
+          totalTagihan: 999999,
+          jumlahBayar: 999999,
+          sisaTunggakan: 0,
+          statusPembayaran: 'LUNAS',
+          metode: 'Tunai',
+          kasir: 'Admin',
+          keterangan: ''
+        },
+        {
+          noTransaksi: 'TRX-202611-002',
+          tanggal: '2026-11-11 09:00:00',
+          idPelanggan: ' a001 ',
+          namaPelanggan: 'Budi',
+          totalTagihan: 50000,
+          jumlahBayar: Number.POSITIVE_INFINITY,
+          sisaTunggakan: Number.NaN,
+          statusPembayaran: 'CICILAN',
+          metode: 'Tunai',
+          kasir: 'Admin',
+          keterangan: ''
+        },
+        {
+          noTransaksi: 'TRX-202611-003',
+          tanggal: '2026-11-12 09:00:00',
+          idPelanggan: 'A001',
+          namaPelanggan: 'Budi',
+          totalTagihan: 50000,
+          jumlahBayar: 20000,
+          sisaTunggakan: 30000,
+          statusPembayaran: 'CICILAN',
+          metode: 'Tunai',
+          kasir: 'Admin',
+          keterangan: ''
+        }
+      ],
+      false
+    );
+    expect(report.meterRecords).toHaveLength(1);
+    expect(report.meterRecords[0]).toMatchObject({
+      id: 'A001',
+      terbayar: 20000,
+      sisaTagihan: 30000,
+      totalTagihan: 50000,
+      status: 'BELUM LUNAS'
+    });
+  });
+
+  it('guards resolveReportRecordRemainingBalance against non-finite and negative values in active and archived periods', () => {
+    const baseMeter: MeterRecord = {
+      id: 'A001',
+      nama: 'Budi',
+      meterLalu: 100,
+      meterKini: 110,
+      pemakaian: 10,
+      tarif: 5000,
+      biayaAir: 50000,
+      tunggakanLalu: 0,
+      totalTagihan: Number.POSITIVE_INFINITY,
+      terbayar: 0,
+      sisaTagihan: Number.NaN,
+      status: 'BELUM LUNAS',
+      isRecorded: true
+    };
+    const infCustomer: Customer = {
+      id: 'A001',
+      nama: 'Budi',
+      meterAwal: 100,
+      tunggakan: Number.POSITIVE_INFINITY,
+      status: 'BELUM LUNAS'
+    };
+    const negCustomer: Customer = {
+      ...infCustomer,
+      tunggakan: -15000
+    };
+
+    expect(resolveReportRecordRemainingBalance(baseMeter, infCustomer, false)).toBe(0);
+    expect(resolveReportRecordRemainingBalance(baseMeter, negCustomer, false)).toBe(0);
+    expect(resolveReportRecordRemainingBalance(baseMeter, undefined, false)).toBe(0);
+    expect(resolveReportRecordRemainingBalance(baseMeter, undefined, true)).toBe(0);
+    expect(resolveReportRecordRemainingBalance({ ...baseMeter, sisaTagihan: 25000 }, infCustomer, true)).toBe(25000);
+    expect(resolveReportRecordRemainingBalance({ ...baseMeter, sisaTagihan: 25000 }, { ...infCustomer, tunggakan: 12000 }, false)).toBe(12000);
+  });
+
+  it('guards computeDashboardKpis and summarizeCashBreakdown against non-finite amounts', () => {
+    const customers: Customer[] = [
+      { id: 'A001', nama: 'Budi', meterAwal: 100, tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' },
+      { id: 'A002', nama: 'Siti', meterAwal: 50, tunggakan: 15000, status: 'BELUM LUNAS' }
+    ];
+    const meterRecords: MeterRecord[] = [
+      {
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 100,
+        meterKini: 110,
+        pemakaian: Number.NaN,
+        tarif: 5000,
+        biayaAir: Number.POSITIVE_INFINITY,
+        tunggakanLalu: 0,
+        totalTagihan: Number.POSITIVE_INFINITY,
+        terbayar: 0,
+        sisaTagihan: Number.POSITIVE_INFINITY,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }
+    ];
+    const txs: PaymentTransaction[] = [
+      {
+        noTransaksi: 'TRX-202612-901',
+        tanggal: '2026-12-10 09:00:00',
+        idPelanggan: 'A001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: Number.POSITIVE_INFINITY,
+        sisaTunggakan: 0,
+        statusPembayaran: 'LUNAS',
+        metode: 'Tunai',
+        kasir: 'Admin',
+        keterangan: ''
+      },
+      {
+        noTransaksi: 'TRX-202612-902',
+        tanggal: '2026-12-11 09:00:00',
+        idPelanggan: 'A002',
+        namaPelanggan: 'Siti',
+        totalTagihan: 35000,
+        jumlahBayar: 20000,
+        sisaTunggakan: 15000,
+        statusPembayaran: 'CICILAN',
+        metode: 'Transfer',
+        kasir: 'Admin',
+        keterangan: ''
+      }
+    ];
+
+    const kpis = computeDashboardKpis(customers, meterRecords, txs, 'Desember 2026');
+    expect(kpis.totalPemakaian).toBe(0);
+    expect(kpis.totalBiayaAir).toBe(0);
+    expect(kpis.totalTagihanBerjalan).toBe(0);
+    expect(kpis.totalKasMasuk).toBe(20000);
+    expect(kpis.totalTunggakan).toBe(15000);
+
+    const breakdown = summarizeCashBreakdown(txs);
+    expect(breakdown.totalKasSistem).toBe(20000);
+    expect(breakdown.totalTunai).toBe(0);
+    expect(breakdown.totalTransfer).toBe(20000);
+  });
+
+  it('guards buildPdfSummary, resolvePdfRemainingBalance, and buildAllPeriodsSummaryRows against non-finite amounts', () => {
+    const customers: Customer[] = [
+      { id: 'A001', nama: 'Budi', meterAwal: 100, tunggakan: Number.NaN, status: 'BELUM LUNAS' }
+    ];
+    const meters: MeterRecord[] = [
+      {
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 100,
+        meterKini: 112,
+        pemakaian: Number.POSITIVE_INFINITY,
+        tarif: 5000,
+        biayaAir: Number.NaN,
+        tunggakanLalu: Number.NEGATIVE_INFINITY,
+        totalTagihan: Number.POSITIVE_INFINITY,
+        terbayar: Number.POSITIVE_INFINITY,
+        sisaTagihan: Number.NaN,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }
+    ];
+    const txs: PaymentTransaction[] = [
+      {
+        noTransaksi: 'TRX-202612-903',
+        tanggal: '2026-12-12 08:00:00',
+        idPelanggan: 'A001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: Number.POSITIVE_INFINITY,
+        sisaTunggakan: 0,
+        statusPembayaran: 'LUNAS',
+        metode: 'Tunai',
+        kasir: 'Admin',
+        keterangan: ''
+      }
+    ];
+
+    expect(resolvePdfRemainingBalance(meters[0], customers[0])).toBe(0);
+    const pdfSummary = buildPdfSummary(customers, meters, txs, 'Desember 2026');
+    expect(pdfSummary.totalPemakaian).toBe(0);
+    expect(pdfSummary.totalBiayaAir).toBe(0);
+    expect(pdfSummary.totalTunggakanLalu).toBe(0);
+    expect(pdfSummary.totalTagihan).toBe(0);
+    expect(pdfSummary.totalTerbayarMeter).toBe(0);
+    expect(pdfSummary.totalKasMasuk).toBe(0);
+    expect(pdfSummary.totalSisaPiutang).toBe(0);
+
+    const summaryRows = buildAllPeriodsSummaryRows('AIR TEST', [
+      {
+        periode: 'Desember 2026',
+        sourceLabel: 'Periode Aktif',
+        settings: {
+          tarifDefault: 5000,
+          namaUsaha: 'AIR TEST',
+          periodeAktif: 'Desember 2026',
+          alamatUsaha: '-',
+          kontakHp: '-',
+          catatanStruk: '-',
+          namaBankRek: '-'
+        },
+        customers,
+        meterRecords: meters,
+        transactions: txs
+      }
+    ]);
+    const row = summaryRows[4];
+    expect(row[6]).toBe(0);
+    expect(row[7]).toBe(0);
+    expect(row[8]).toBe(0);
+    expect(row[9]).toBe(0);
+  });
 });
+
+describe('Putaran 14 non-finite and malformed input guards', () => {
+  it('guards generateSetupGsCode and generateWhatsAppMessage against non-finite amounts', () => {
+    const template = [
+      'var settings = [',
+      '  ["Tarif Default", 5000],',
+      '  ["Nama Usaha", "AIR LAMA"],',
+      '  ["Periode Aktif", "Desember 2026"],',
+      '  ["Alamat Usaha", "-"],',
+      '  ["Kontak / No WA", "-"],',
+      '  ["Catatan Struk", "-"],',
+      '  ["Rekening Kasir", "-"],',
+      '  ["Batas Lonjakan Pemakaian (m³)", 40],',
+      '  ["Batas Selisih Rekonsiliasi", 50000]',
+      '];',
+      'var customerData = [];',
+      'var meterData = [];',
+      'var sample = [];',
+      'var txData = [];'
+    ].join('\n');
+
+    const generated = generateSetupGsCode(
+      template,
+      {
+        tarifDefault: Number.POSITIVE_INFINITY,
+        namaUsaha: 'AIR TEST',
+        periodeAktif: 'Desember 2026',
+        alamatUsaha: '-',
+        kontakHp: '-',
+        catatanStruk: '-',
+        namaBankRek: '-',
+        batasLonjakan: Number.POSITIVE_INFINITY,
+        batasSelisihRekonsiliasi: Number.NaN
+      },
+      [{ id: 'A001', nama: 'Budi', meterAwal: Number.NaN, tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' }],
+      [
+        {
+          id: 'A001',
+          nama: 'Budi',
+          meterLalu: 0,
+          meterKini: 10,
+          pemakaian: 10,
+          tarif: 5000,
+          biayaAir: 50000,
+          tunggakanLalu: Number.NEGATIVE_INFINITY,
+          totalTagihan: 50000,
+          terbayar: 0,
+          sisaTagihan: 50000,
+          status: 'BELUM LUNAS',
+          isRecorded: true
+        }
+      ],
+      [
+        {
+          noTransaksi: 'TRX-202612-001',
+          tanggal: '2026-12-10 09:00:00',
+          idPelanggan: 'A001',
+          namaPelanggan: 'Budi',
+          totalTagihan: Number.POSITIVE_INFINITY,
+          jumlahBayar: Number.POSITIVE_INFINITY,
+          sisaTunggakan: Number.NaN,
+          statusPembayaran: 'LUNAS',
+          metode: 'Tunai',
+          kasir: 'Admin',
+          keterangan: ''
+        }
+      ]
+    );
+
+    expect(generated).not.toContain('Infinity');
+    expect(generated).not.toContain('NaN');
+    expect(generated).toContain('["Tarif Default", 0]');
+    expect(generated).toContain('["Batas Lonjakan Pemakaian (m³)", 40]');
+
+    const msg = generateWhatsAppMessage({
+      namaPelanggan: 'Budi',
+      idPelanggan: 'A001',
+      periode: 'Desember 2026',
+      meterLalu: 10,
+      meterKini: 20,
+      pemakaian: 10,
+      tarif: 5000,
+      biayaAir: 50000,
+      tunggakanLalu: 0,
+      totalTagihan: Number.POSITIVE_INFINITY,
+      sudahDibayar: Number.POSITIVE_INFINITY,
+      jumlahBayar: Number.POSITIVE_INFINITY,
+      sisaTunggakan: Number.NaN
+    });
+    expect(msg).toContain('*TAGIHAN PEMAKAIAN AIR*');
+    expect(msg).not.toContain('BUKTI PEMBAYARAN AIR');
+    expect(msg).not.toContain('NaN');
+    expect(msg).not.toContain('Infinity');
+  });
+
+  it('guards bulkParser, periodReports, and resolvePrintRemainingBalance against malformed IDs and non-finite inputs', () => {
+    const malformedCustomers = [
+      { id: undefined as unknown as string, nama: 'Rusak', meterAwal: 0, tunggakan: 0, status: 'LUNAS' as const },
+      { id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: 0, status: 'LUNAS' as const }
+    ];
+    const parsed = parseBulkCustomersText('Siti | 25 | 0', malformedCustomers, false);
+    expect(parsed.errors).toHaveLength(0);
+    expect(parsed.parsed).toHaveLength(1);
+    expect(parsed.parsed[0].id).toBe('A002');
+
+    expect(periodNameToKey(12345 as unknown as string)).toBeNull();
+    expect(shiftMonthKey(null as unknown as string, 1)).toBe('');
+
+    const reconstructed = reconstructReportForMonthKey(
+      '2026-11',
+      {
+        tarifDefault: 5000,
+        namaUsaha: 'AIR TEST',
+        periodeAktif: 'Desember 2026',
+        alamatUsaha: '-',
+        kontakHp: '-',
+        catatanStruk: '-',
+        namaBankRek: '-'
+      },
+      malformedCustomers.slice(1),
+      [
+        {
+          id: 'A001',
+          nama: 'Budi',
+          meterLalu: Number.POSITIVE_INFINITY,
+          meterKini: 0,
+          pemakaian: 0,
+          tarif: 5000,
+          biayaAir: 0,
+          tunggakanLalu: Number.NaN,
+          totalTagihan: 0,
+          terbayar: 0,
+          sisaTagihan: 0,
+          status: 'BELUM INPUT',
+          isRecorded: false
+        }
+      ],
+      [],
+      true
+    );
+    expect(reconstructed.meterRecords[0].meterLalu).toBe(0);
+    expect(reconstructed.meterRecords[0].meterKini).toBe(0);
+
+    expect(
+      resolvePrintRemainingBalance(
+        {
+          id: 'A001',
+          nama: 'Budi',
+          meterLalu: 0,
+          meterKini: 0,
+          pemakaian: 0,
+          tarif: 5000,
+          biayaAir: 0,
+          tunggakanLalu: 0,
+          totalTagihan: Number.POSITIVE_INFINITY,
+          terbayar: 0,
+          sisaTagihan: Number.NaN,
+          status: 'BELUM LUNAS',
+          isRecorded: true
+        },
+        { id: 'A001', nama: 'Budi', meterAwal: 0, tunggakan: Number.NEGATIVE_INFINITY, status: 'BELUM LUNAS' }
+      )
+    ).toBe(0);
+  });
+
+  it('preserves frozen tarif = 0 and guards non-finite inputs in computeRevisedMeterBilling', () => {
+    const frozenZeroMeter: MeterRecord = {
+      id: 'A001',
+      nama: 'Budi',
+      meterLalu: 10,
+      meterKini: 20,
+      pemakaian: 10,
+      tarif: 0,
+      biayaAir: 0,
+      tunggakanLalu: 0,
+      totalTagihan: 0,
+      terbayar: 0,
+      sisaTagihan: 0,
+      status: 'LUNAS',
+      isRecorded: true
+    };
+    const frozenResult = computeRevisedMeterBilling({
+      meter: frozenZeroMeter,
+      fallbackTunggakan: 50000,
+      newMeterKini: 35,
+      newMeterLalu: 10,
+      defaultTarif: 4000
+    });
+    expect(frozenResult.rowTarif).toBe(0);
+    expect(frozenResult.newPemakaian).toBe(25);
+    expect(frozenResult.newBiayaAir).toBe(0);
+    expect(frozenResult.newTotalTagihan).toBe(0);
+    expect(frozenResult.newStatus).toBe('LUNAS');
+
+    const corruptedMeter: MeterRecord = {
+      ...frozenZeroMeter,
+      tarif: Number.POSITIVE_INFINITY,
+      tunggakanLalu: Number.POSITIVE_INFINITY,
+      terbayar: Number.NaN
+    };
+    const sanitizedResult = computeRevisedMeterBilling({
+      meter: corruptedMeter,
+      fallbackTunggakan: Number.POSITIVE_INFINITY,
+      newMeterKini: 25,
+      newMeterLalu: 10,
+      defaultTarif: 3000,
+      uncommittedPaidDelta: Number.POSITIVE_INFINITY
+    });
+    expect(sanitizedResult.rowTarif).toBe(3000);
+    expect(sanitizedResult.newPemakaian).toBe(15);
+    expect(sanitizedResult.newBiayaAir).toBe(45000);
+    expect(sanitizedResult.tunggakanLalu).toBe(0);
+    expect(sanitizedResult.terbayar).toBe(0);
+    expect(sanitizedResult.newTotalTagihan).toBe(45000);
+    expect(sanitizedResult.newSisaTagihan).toBe(45000);
+    expect(sanitizedResult.newStatus).toBe('BELUM LUNAS');
+  });
+
+  it('guards rollback and payment revision balance helpers against Infinity and NaN deltas', () => {
+    const meters: MeterRecord[] = [
+      {
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 10,
+        meterKini: 20,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: Number.POSITIVE_INFINITY,
+        totalTagihan: Number.POSITIVE_INFINITY,
+        terbayar: 20000,
+        sisaTagihan: Number.NaN,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }
+    ];
+    const rolledMeters = rollbackMeterRecordPaymentDelta(meters, 'A001', Number.POSITIVE_INFINITY);
+    expect(rolledMeters[0].totalTagihan).toBe(50000);
+    expect(rolledMeters[0].terbayar).toBe(20000);
+    expect(rolledMeters[0].sisaTagihan).toBe(30000);
+
+    const customers: Customer[] = [
+      { id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' }
+    ];
+    const rolledCust = rollbackCustomerPaymentDelta(customers, 'A001', Number.NaN);
+    expect(rolledCust[0].tunggakan).toBe(0);
+    expect(rolledCust[0].status).toBe('LUNAS');
+
+    const rolledClamped = rollbackCustomerPaymentDeltaClamped(customers, 'A001', Number.POSITIVE_INFINITY, 50000);
+    expect(rolledClamped[0].tunggakan).toBe(0);
+    expect(rolledClamped[0].status).toBe('LUNAS');
+
+    const revMeter = computeRevisedPaymentBalances({
+      meter: meters[0],
+      customer: customers[0],
+      diff: Number.POSITIVE_INFINITY,
+      uncommittedPaidDelta: Number.NEGATIVE_INFINITY
+    });
+    expect(revMeter).not.toBeNull();
+    expect(revMeter!.totalTagihan).toBe(50000);
+    expect(revMeter!.newTerbayar).toBe(20000);
+    expect(revMeter!.newSisa).toBe(30000);
+
+    const revCust = computeRevisedPaymentBalances({
+      meter: undefined,
+      customer: { id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: 40000, status: 'BELUM LUNAS' },
+      diff: Number.NaN,
+      uncommittedPaidDelta: Number.POSITIVE_INFINITY
+    });
+    expect(revCust).not.toBeNull();
+    expect(revCust!.newSisa).toBe(40000);
+    expect(revCust!.newCustomerStatus).toBe('BELUM LUNAS');
+  });
+
+  it('guards applySequentialPaymentRevision and applySequentialPaymentCancel against Infinity and NaN values', () => {
+    const draft: BalanceDraftState = {
+      customers: [{ id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' }],
+      meterRecords: [{
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 10,
+        meterKini: 20,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: Number.POSITIVE_INFINITY,
+        totalTagihan: Number.POSITIVE_INFINITY,
+        terbayar: Number.NaN,
+        sisaTagihan: Number.NaN,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }],
+      transactions: [{
+        noTransaksi: 'TRX-001',
+        tanggal: '2026-12-10 10:00:00',
+        idPelanggan: 'A001',
+        namaPelanggan: 'Budi',
+        totalTagihan: 50000,
+        jumlahBayar: Number.POSITIVE_INFINITY,
+        sisaTunggakan: Number.NaN,
+        metode: 'Tunai',
+        statusPembayaran: 'CICILAN',
+        kasir: 'Admin',
+        keterangan: ''
+      }]
+    };
+    const revLog = {
+      id: 'REV-1',
+      timestamp: '2026-12-11 10:00:00',
+      jumlahBayarSebelum: 0,
+      jumlahBayarSesudah: 20000,
+      metodeSebelum: 'Tunai',
+      metodeSesudah: 'Tunai',
+      alasan: 'Uji angka non-finit',
+      petugas: 'Admin',
+      tipe: 'REVISI_NOMINAL' as const
+    };
+    const revRes = applySequentialPaymentRevision({
+      draft,
+      noTransaksi: 'TRX-001',
+      newJumlahBayar: 20000,
+      newMetode: 'Tunai',
+      newKasir: 'Admin',
+      newKeterangan: '',
+      cleanReason: 'Uji angka non-finit',
+      isClosedPeriod: false,
+      uncommittedPaidDelta: Number.POSITIVE_INFINITY,
+      logEntry: revLog,
+      dateStr: '2026-12-11 10:00:00'
+    });
+    expect(revRes.applied).toBe(true);
+    expect(Number.isFinite(revRes.diff)).toBe(true);
+    expect(revRes.newSisaTunggakan).toBe(30000);
+    expect(revRes.nextDraft.meterRecords[0].totalTagihan).toBe(50000);
+    expect(revRes.nextDraft.meterRecords[0].terbayar).toBe(20000);
+    expect(revRes.nextDraft.meterRecords[0].sisaTagihan).toBe(30000);
+
+    const cancelRes = applySequentialPaymentCancel({
+      draft,
+      noTransaksi: 'TRX-001',
+      cleanReason: 'Uji batal non-finit',
+      uncommittedPaidDelta: Number.POSITIVE_INFINITY,
+      logEntry: { ...revLog, id: 'REV-2', tipe: 'BATAL_TRANSAKSI' },
+      dateStr: '2026-12-11 11:00:00'
+    });
+    expect(cancelRes.applied).toBe(true);
+    expect(cancelRes.bayarToRevert).toBe(0);
+    expect(cancelRes.customerTunggakan).toBe(50000);
+    expect(cancelRes.nextDraft.meterRecords[0].sisaTagihan).toBe(50000);
+  });
+
+  it('guards applySequentialMeterReset and applySafeSaveMeterRollback against non-finite values', () => {
+    const resetDraft: BalanceDraftState = {
+      customers: [{ id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' }],
+      meterRecords: [{
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 10,
+        meterKini: 20,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: Number.POSITIVE_INFINITY,
+        totalTagihan: Number.POSITIVE_INFINITY,
+        terbayar: Number.NaN,
+        sisaTagihan: Number.NaN,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }],
+      transactions: []
+    };
+    const resetRes = applySequentialMeterReset({
+      draft: resetDraft,
+      targetUpper: 'A001',
+      defaultTarif: Number.POSITIVE_INFINITY,
+      uncommittedPaidDelta: Number.POSITIVE_INFINITY,
+      logEntry: {
+        id: 'RST-1',
+        timestamp: '2026-12-11 12:00:00',
+        meterKiniSebelum: 20,
+        meterKiniSesudah: 10,
+        pemakaianSebelum: 10,
+        pemakaianSesudah: 0,
+        alasan: 'Reset uji non-finit',
+        petugas: 'Admin',
+        tipe: 'BATAL_CATAT'
+      },
+      dateStr: '2026-12-11 12:00:00',
+      reason: 'Reset uji non-finit'
+    });
+    expect(resetRes.applied).toBe(true);
+    expect(resetRes.customerTunggakan).toBe(0);
+    expect(resetRes.nextMeterRecord?.tarif).toBe(0);
+    expect(resetRes.nextMeterRecord?.totalTagihan).toBe(0);
+    expect(resetRes.nextMeterRecord?.terbayar).toBe(0);
+
+    const rollbackRes = applySafeSaveMeterRollback({
+      targetUpper: 'A001',
+      opId: 'op-1',
+      latestOpId: 'op-1',
+      applySeqBefore: 1,
+      currentApplySeq: 1,
+      sessionEpochBefore: 1,
+      currentSessionEpoch: 1,
+      isSameActiveSession: true,
+      meterVersionBefore: 1,
+      currentMeterVersion: 1,
+      paymentVersionBefore: 1,
+      currentPaymentVersion: 2,
+      existingMeter: {
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 10,
+        meterKini: 20,
+        pemakaian: 10,
+        tarif: 5000,
+        biayaAir: 50000,
+        tunggakanLalu: Number.POSITIVE_INFINITY,
+        totalTagihan: Number.NaN,
+        terbayar: 0,
+        sisaTagihan: 0,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      },
+      prevCustomerBilling: { tunggakan: Number.POSITIVE_INFINITY, status: 'BELUM LUNAS' },
+      currentMeters: [{
+        id: 'A001',
+        nama: 'Budi',
+        meterLalu: 10,
+        meterKini: 30,
+        pemakaian: 20,
+        tarif: 5000,
+        biayaAir: 100000,
+        tunggakanLalu: 0,
+        totalTagihan: 100000,
+        terbayar: Number.NaN,
+        sisaTagihan: 100000,
+        status: 'BELUM LUNAS',
+        isRecorded: true
+      }],
+      currentCustomers: [{ id: 'A001', nama: 'Budi', meterAwal: 10, tunggakan: 100000, status: 'BELUM LUNAS' }]
+    });
+    expect(rollbackRes.action).toBe('rolled_back_reading_only');
+    expect(rollbackRes.nextMeters[0].totalTagihan).toBe(50000);
+    expect(rollbackRes.nextMeters[0].terbayar).toBe(0);
+    expect(rollbackRes.nextMeters[0].sisaTagihan).toBe(50000);
+    expect(rollbackRes.nextCustomers[0].tunggakan).toBe(50000);
+  });
+});
+
+

@@ -4964,6 +4964,106 @@ describe('Backend GAS Integration Suite (10 Pengujian Aktual Setup/Migrasi/Api/C
     expect(shInput.getRange(rZero, 6).getValue()).toBe(0);
     expect(shInput.getRange(rBlank, 6).getValue()).toBe(19000);
   });
+
+  it('37. Audit Mendalam Putaran 17: bekukanTarifBarisTercatat_ terima fallbackTarif=0, updateSettingsApi tolak tarifDefault non-finit, getTarifDefault tolak boolean/spasi, dan sinkronkanStatusPelanggan jaga Infinity', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shPel = env.ss.getSheetByName('DATA PELANGGAN')!;
+    const shSetting = env.ss.getSheetByName('SETTING')!;
+
+    env.invokePost('addCustomer', {
+      id: 'Z001',
+      nama: 'Pelanggan Uji Putaran 17',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminToken);
+    env.invokePost('saveMeter', {
+      id: 'Z001',
+      meterKini: 20,
+      periode: 'Desember 2026',
+      actionId: 'MTR-Z001-17'
+    }, adminToken);
+
+    const rZ = shInput.getDataRange().getValues().findIndex((r: unknown[]) => String(r[0]) === 'Z001') + 1;
+    shInput.getRange(rZ, 6).setValue('');
+    env.ctx.bekukanTarifBarisTercatat_(env.ss, 0);
+    expect(shInput.getRange(rZ, 6).getValue()).toBe(0);
+
+    shSetting.getRange('B1').setValue(true);
+    expect(env.ctx.getTarifDefault()).toBe(19000);
+    shSetting.getRange('B1').setValue('   ');
+    expect(env.ctx.getTarifDefault()).toBe(19000);
+    shSetting.getRange('B1').setValue(0);
+    expect(env.ctx.getTarifDefault()).toBe(0);
+
+    shSetting.getRange('B1').setValue(19000);
+    env.invokePost('updateSettings', {
+      settings: { tarifDefault: Number.POSITIVE_INFINITY },
+      alasan: 'Uji tolak tarifDefault Infinity'
+    }, adminToken);
+    expect(shSetting.getRange('B1').getValue()).toBe(19000);
+
+    const rPel = shPel.getDataRange().getValues().findIndex((r: unknown[]) => String(r[0]) === 'Z001') + 1;
+    env.ctx.sinkronkanStatusPelanggan(env.ss, 'Z001', 'LUNAS', Number.POSITIVE_INFINITY);
+    expect(shPel.getRange(rPel, 4).getValue()).toBe(0);
+  });
+
+  it('38. Audit Mendalam Putaran 18: ambilSettings & updateSettingsApi jaga tarifDefault=0, tolak boolean/spasi/Infinity, dan migrasiV2 abaikan boolean B1', () => {
+    const env = createBootstrappedEnv();
+    const { token: adminToken } = env.loginAs('admin', 'AdminPass#123');
+    const shInput = env.ss.getSheetByName('INPUT METER')!;
+    const shSetting = env.ss.getSheetByName('SETTING')!;
+
+    shSetting.getRange('B1').setValue(0);
+    expect(env.ctx.ambilSettings().settings.tarifDefault).toBe(0);
+
+    shSetting.getRange('B1').setValue(true);
+    expect(env.ctx.ambilSettings().settings.tarifDefault).toBe(19000);
+    shSetting.getRange('B1').setValue('   ');
+    expect(env.ctx.ambilSettings().settings.tarifDefault).toBe(19000);
+    shSetting.getRange('B1').setValue(Number.POSITIVE_INFINITY);
+    expect(env.ctx.ambilSettings().settings.tarifDefault).toBe(19000);
+
+    shSetting.getRange('B8').setValue(true);
+    expect(env.ctx.ambilSettings().settings.batasLonjakan).toBe(40);
+    expect(env.ctx.getBatasLonjakan_(env.ss)).toBe(40);
+    shSetting.getRange('B9').setValue(false);
+    expect(env.ctx.ambilSettings().settings.batasSelisihRekonsiliasi).toBe(50000);
+
+    shSetting.getRange('B1').setValue(0);
+    const addRes = env.invokePost('addCustomer', {
+      id: 'Z002',
+      nama: 'Pelanggan Uji Putaran 18',
+      meterAwal: 10,
+      tunggakan: 0
+    }, adminToken);
+    expect(addRes.success).toBe(true);
+    const saveRes = env.invokePost('saveMeter', {
+      id: 'Z002',
+      meterKini: 25,
+      periode: 'Desember 2026',
+      actionId: 'MTR-Z002-18'
+    }, adminToken);
+    expect(saveRes.success).toBe(true);
+    const rZ2 = shInput.getDataRange().getValues().findIndex((r: unknown[]) => String(r[0]) === 'Z002') + 1;
+
+    shInput.getRange(rZ2, 6).setValue('');
+    const updRes = env.invokePost('updateSettings', {
+      settings: { tarifDefault: 15000 },
+      alasan: 'Uji freeze dari tarif 0 ke 15000'
+    }, adminToken);
+    expect(updRes.success).toBe(true);
+    expect(shInput.getRange(rZ2, 6).getValue()).toBe(0);
+
+    // migrasiV2 tidak boleh memperlakukan SETTING!B1=true sebagai tarif 1
+    shSetting.getRange('B1').setValue(true);
+    shInput.getRange(rZ2, 6).setValue('');
+    shInput.getRange(rZ2, 6).setFormula('=""');
+    const migRes = env.ctx.migrasiV2(false);
+    expect(migRes.success).toBe(true);
+    expect(shInput.getRange(rZ2, 6).getValue()).toBe(0);
+  });
 });
 
 describe('Offline Sync Concurrency & Resilience Suite (8 Pengujian A-H)', () => {

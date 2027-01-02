@@ -16,16 +16,22 @@ export const ThemeSwitcher: React.FC = () => {
   const { theme, setTheme } = useTheme();
   const [isOpen, setIsOpen] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
   const CurrentIcon = themeOptions.find((option) => option.value === theme)?.Icon ?? Contrast;
 
   useEffect(() => {
+    if (!isOpen) return;
     const handlePointerDown = (event: PointerEvent) => {
       if (!(event.target instanceof Node) || !popoverRef.current?.contains(event.target)) {
         setIsOpen(false);
       }
     };
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') setIsOpen(false);
+      if (event.key === 'Escape') {
+        event.stopPropagation();
+        setIsOpen(false);
+        triggerRef.current?.focus();
+      }
     };
 
     document.addEventListener('pointerdown', handlePointerDown);
@@ -34,11 +40,12 @@ export const ThemeSwitcher: React.FC = () => {
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('keydown', handleKeyDown);
     };
-  }, []);
+  }, [isOpen]);
 
   return (
     <div ref={popoverRef} className="relative shrink-0">
       <button
+        ref={triggerRef}
         type="button"
         onClick={() => setIsOpen((open) => !open)}
         className="w-9 h-9 rounded-full flex items-center justify-center bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 transition-colors cursor-pointer"
@@ -64,6 +71,7 @@ export const ThemeSwitcher: React.FC = () => {
               onClick={() => {
                 setTheme(value);
                 setIsOpen(false);
+                triggerRef.current?.focus();
               }}
               className="w-full flex items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm text-slate-200 hover:bg-slate-800 transition-colors cursor-pointer"
             >

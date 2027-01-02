@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Code2,
   Copy,
@@ -17,7 +17,7 @@ import {
   loadMigrasiGsCode,
   loadSetupGsCode
 } from '../../utils/appsScriptCode';
-import { copyTextToClipboard, formatPeriode, formatRupiah } from '../../utils/formatters';
+import { copyTextToClipboard, formatPeriode, formatRupiah, isRevisionLogMethod } from '../../utils/formatters';
 import { filterTransactionsByPeriod } from '../../utils/periodReports';
 
 interface AppsScriptHubViewProps {
@@ -40,6 +40,15 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
   const [rawCodes, setRawCodes] = useState<Partial<Record<'setup' | 'code' | 'api' | 'migrasi', string>>>({});
   const [loadingFile, setLoadingFile] = useState<'setup' | 'code' | 'api' | 'migrasi' | null>(null);
   const [loadError, setLoadError] = useState<string>('');
+  const copiedTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+    };
+  }, []);
 
   const displayPeriode = formatPeriode(settings.periodeAktif) || settings.periodeAktif;
 
@@ -90,12 +99,18 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
 
   const totalKasTerkini = useMemo(() => {
     return filterTransactionsByPeriod(transactions, displayPeriode)
-      .filter(t => !t.isCancelled && !['REVISI METER', 'REVISI PEMBAYARAN'].includes(String(t.metode || '').toUpperCase()))
-      .reduce((sum, t) => sum + (t.jumlahBayar || 0), 0);
+      .filter(t => !t.isCancelled && !isRevisionLogMethod(t.metode))
+      .reduce((sum, t) => {
+        const val = Number(t.jumlahBayar);
+        return sum + (Number.isFinite(val) ? val : 0);
+      }, 0);
   }, [transactions, displayPeriode]);
 
   const totalTunggakanTerkini = useMemo(() => {
-    return customers.reduce((sum, c) => sum + (c.tunggakan || 0), 0);
+    return customers.reduce((sum, c) => {
+      const val = Number(c.tunggakan);
+      return sum + (Number.isFinite(val) ? val : 0);
+    }, 0);
   }, [customers]);
 
   const files = [
@@ -136,7 +151,13 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
     const ok = await copyTextToClipboard(code);
     if (ok) {
       setCopiedKey(id);
-      setTimeout(() => setCopiedKey(null), 2500);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        setCopiedKey(null);
+        copiedTimerRef.current = null;
+      }, 2500);
     }
   };
 
@@ -146,7 +167,10 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
     const a = document.createElement('a');
     a.href = url;
     a.download = fileName;
+    a.className = 'hidden';
+    document.body.appendChild(a);
     a.click();
+    a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
   return (
@@ -188,6 +212,7 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
 
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <button
+            type="button"
             onClick={onDownloadTemplate}
             className="bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-xs px-4 py-2.5 rounded-xl shadow-lg shadow-emerald-600/30 flex items-center gap-2 transition-all active:scale-95"
           >
@@ -251,6 +276,7 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
         <div className="flex items-center gap-2 overflow-x-auto pb-1">
           {files.map((file) => (
             <button
+              type="button"
               key={file.id}
               onClick={() => setActiveFile(file.id)}
               className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-semibold whitespace-nowrap transition-all ${
@@ -285,6 +311,7 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
 
             <div className="flex items-center gap-2 shrink-0">
               <button
+                type="button"
                 disabled={!currentFile.code || isCurrentFileLoading}
                 onClick={() => handleDownloadFile(currentFile.fileName, currentFile.code)}
                 className="bg-slate-800 hover:bg-slate-700 disabled:opacity-50 disabled:cursor-not-allowed text-slate-200 border border-slate-700 font-semibold text-xs px-3 py-2 rounded-xl flex items-center justify-center gap-1.5 transition-all"
@@ -295,6 +322,7 @@ export const AppsScriptHubView: React.FC<AppsScriptHubViewProps> = ({
               </button>
               
               <button
+                type="button"
                 disabled={!currentFile.code || isCurrentFileLoading}
                 onClick={() => handleCopy(currentFile.code, currentFile.id)}
                 className="bg-cyan-600 hover:bg-cyan-500 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold text-xs px-4 py-2 rounded-xl flex items-center justify-center gap-1.5 shadow-md shadow-cyan-600/30 transition-all active:scale-95"

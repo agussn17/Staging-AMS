@@ -142,6 +142,22 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
     typeof navigator === 'undefined' ? true : navigator.onLine
   );
   const abortControllerRef = useRef<AbortController | null>(null);
+  const exportAbortRef = useRef<AbortController | null>(null);
+  const copiedTimerRef = useRef<number | null>(null);
+  const isMountedRef = useRef<boolean>(true);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      abortControllerRef.current?.abort();
+      exportAbortRef.current?.abort();
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+        copiedTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const isUrlValid = isValidGasWebAppUrl(webAppUrl);
   const hasToken = Boolean(String(authToken || '').trim());
@@ -293,6 +309,9 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
     let exportTruncated = false;
 
     if (totalCount > logs.length && canQueryServer && webAppUrl && authToken) {
+      exportAbortRef.current?.abort();
+      const exportController = new AbortController();
+      exportAbortRef.current = exportController;
       setIsExportingCsv(true);
       try {
         const collected: AuditLogEntry[] = [];
@@ -302,8 +321,8 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
         let serverTotal = totalCount;
 
         for (let page = 0; page < maxPages; page++) {
-          const controller = new AbortController();
-          const timeoutId = window.setTimeout(() => controller.abort(), 15_000);
+          if (exportController.signal.aborted || !isMountedRef.current) return;
+          const timeoutId = window.setTimeout(() => exportController.abort(), 15_000);
           let payload: any;
           try {
             const res = await fetch(webAppUrl.trim(), {
@@ -318,9 +337,10 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
                 entityType: selectedEntityType,
                 search: debouncedSearch
               }),
-              signal: controller.signal
+              signal: exportController.signal
             });
             payload = await res.json();
+            if (exportController.signal.aborted || !isMountedRef.current) return;
             if (payload?.authRequired === true) {
               window.dispatchEvent(new Event('auth-expired'));
               return;
@@ -345,16 +365,32 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
           }
         }
 
-        if (collected.length > 0) {
-          rowsToExport = collected;
+        if (collected.length === 0) {
+          if (isMountedRef.current) {
+            onShowToast?.('Tidak ada log audit yang cocok untuk diekspor.', 'warning', 'Export CSV Kosong');
+          }
+          return;
         }
+        rowsToExport = collected;
       } catch (err) {
+        if ((err as Error)?.name === 'AbortError') {
+          if (isMountedRef.current) {
+            onShowToast?.('Permintaan export CSV dibatalkan atau melebihi batas waktu.', 'warning', 'Export CSV Dibatalkan');
+          }
+          return;
+        }
         const msg = (err as Error)?.message || 'Gagal memuat seluruh log audit dari server.';
-        onShowToast?.(msg, 'error', 'Export CSV Gagal');
-        setIsExportingCsv(false);
+        if (isMountedRef.current) {
+          onShowToast?.(msg, 'error', 'Export CSV Gagal');
+        }
         return;
       } finally {
-        setIsExportingCsv(false);
+        if (exportAbortRef.current === exportController) {
+          exportAbortRef.current = null;
+        }
+        if (isMountedRef.current) {
+          setIsExportingCsv(false);
+        }
       }
     }
 
@@ -421,7 +457,13 @@ export const AuditLogView: React.FC<AuditLogViewProps> = ({
     const ok = await copyTextToClipboard(requestId);
     if (ok) {
       setCopiedRequestId(true);
-      window.setTimeout(() => setCopiedRequestId(false), 2000);
+      if (copiedTimerRef.current !== null) {
+        window.clearTimeout(copiedTimerRef.current);
+      }
+      copiedTimerRef.current = window.setTimeout(() => {
+        copiedTimerRef.current = null;
+        setCopiedRequestId(false);
+      }, 2000);
     } else {
       onShowToast?.('Gagal menyalin Request ID.', 'error');
     }
